@@ -1,6 +1,6 @@
 # Maintenance Coordinator
 
-Facility maintenance-window coordination for the Data Center Control Plane (DCCP).
+Facility maintenance-window coordination.
 
 The Maintenance Coordinator answers one question and refuses to pretend it knows the answer to any
 other:
@@ -9,7 +9,7 @@ other:
 > obligations, service classes, or active facility constraints — and what sequence of
 > drains, isolations and verifications is required before, during and after the window?**
 
-It is DCCP repository 38 of 72, and it sits in tranche 5 (physical fleet lifecycle). It is C++20,
+It is C++20,
 dependency-free beyond the standard library, and builds warning-clean under `/W4 /WX` (MSVC) and
 `-Wall -Wextra -Wpedantic -Werror` (GCC/Clang).
 
