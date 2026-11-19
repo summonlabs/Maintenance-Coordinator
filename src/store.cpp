@@ -898,8 +898,25 @@ Status Store::Impl::compact_locked() {
 
     const std::wstring from = extended_path(staged);
     const std::wstring to = extended_path(snapshot_path);
-    if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0) {
-        return win32_failure("failed to publish the snapshot", GetLastError());
+    // While a reader has the snapshot open (an inspection, a backup, an antivirus
+    // or indexing scan) the replace fails until the reader closes it, so it is
+    // retried for a bounded time (about 2 s). A directory or a read-only file in
+    // the way is not transient and fails at once.
+    for (int attempt = 0;; ++attempt) {
+        if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0) {
+            break;
+        }
+        const DWORD error = GetLastError();
+        const DWORD attributes = GetFileAttributesW(to.c_str());
+        const bool blocked = attributes != INVALID_FILE_ATTRIBUTES &&
+                             (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY)) != 0;
+        const bool transient =
+            (error == ERROR_ACCESS_DENIED || error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION) &&
+            !blocked;
+        if (!transient || attempt >= 100) {
+            return win32_failure("failed to publish the snapshot", error);
+        }
+        Sleep(20);
     }
     recovery_summary.snapshot_loaded = true;
     recovery_summary.snapshot_sequence = ledger.sequence;

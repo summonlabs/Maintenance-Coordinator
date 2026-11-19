@@ -85,7 +85,9 @@ if(MC_ENABLE_ASAN)
     if(MSVC)
         add_library(mc_sanitizers INTERFACE)
         target_compile_options(mc_sanitizers INTERFACE /fsanitize=address /Zi)
-        target_link_options(mc_sanitizers INTERFACE /INCREMENTAL:NO)
+        # /DEBUG keeps the debug information of the sanitizer objects (LNK4302
+        # without it).
+        target_link_options(mc_sanitizers INTERFACE /INCREMENTAL:NO /DEBUG)
         set(MC_ASAN_ACTIVE ON)
     elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         add_library(mc_sanitizers INTERFACE)

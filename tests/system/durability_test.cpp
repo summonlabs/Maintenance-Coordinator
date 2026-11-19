@@ -15,11 +15,13 @@
 #include "../mc_test.hpp"
 #include "../process.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "mc/engine.hpp"
@@ -347,6 +349,39 @@ MC_TEST(compaction_makes_recovery_independent_of_the_journal) {
     MC_REQUIRE_OK(recovered);
     MC_CHECK_EQ(recovered.value().plans.size(), static_cast<std::size_t>(4));
     MC_CHECK(recovered.value().sequence == compacted.value().sequence);
+}
+
+MC_TEST(a_compaction_waits_for_a_reader_of_the_snapshot) {
+    const std::string directory = make_temp_dir("dur-compact-reader").string();
+    const std::uint32_t probe_exit_120 = run_probe({"write-loop", directory, "4"});
+    MC_CHECK_EQ(probe_exit_120, 0U);
+    // A first compaction publishes the snapshot the reader then opens.
+    const std::uint32_t probe_exit_121 = run_probe({"compact", directory});
+    MC_CHECK_EQ(probe_exit_121, 0U);
+
+    StoreOptions options;
+    options.directory = directory;
+    auto opened = Store::open(options);
+    MC_REQUIRE_OK(opened);
+    auto store = std::move(opened).value();
+
+    // A reader has the snapshot open for a moment (an inspection, a backup, a
+    // scan) while the next compaction replaces it.
+    std::ifstream reader(std::filesystem::path(directory) / "snapshot.mcs", std::ios::binary);
+    const bool reader_open = static_cast<bool>(reader);
+    std::thread release([&reader] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        reader.close();
+    });
+    const auto compacted = store->compact();
+    release.join();
+    MC_CHECK(reader_open);
+    MC_CHECK(compacted.ok());
+    store.reset();
+
+    auto recovered = read_store(directory);
+    MC_REQUIRE_OK(recovered);
+    MC_CHECK_EQ(recovered.value().plans.size(), static_cast<std::size_t>(4));
 }
 
 MC_TEST_MAIN()
