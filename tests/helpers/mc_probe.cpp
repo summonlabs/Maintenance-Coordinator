@@ -104,6 +104,9 @@ int command_hold_lock(const std::string& directory, unsigned milliseconds) {
         return report(opened.status());
     }
     std::cout << "locked\n" << std::flush;
+    // Tells the test that the lock is held.  Asking for it with a second opening
+    // would take it for a moment, and this process could be the one that is refused.
+    std::ofstream(directory + ".held") << "locked\n";
     Sleep(milliseconds);
     return 0;
 }

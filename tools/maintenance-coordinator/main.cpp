@@ -12,10 +12,11 @@
 //
 // Determinism rules honoured here:
 //   * the whole input document is read and validated before the store is opened;
-//   * one process runs exactly one command and issues exactly one call;
+//   * one process runs exactly one command and issues exactly one mutating call;
 //   * no pointer, address, elapsed time or other run-varying fact is printed;
 //   * the default attempt identity is derived from the intent digest, so
-//     repeating a command is a replay rather than a second mutation.
+//     repeating a command is a replay rather than a second mutation; evaluate
+//     and recover add what they look at, so that they can be asked again.
 //
 // Exit codes are the error-code class of the failure:
 //   0 ok, 1 usage (1xx), 2 identity (2xx), 3 authority/fencing (3xx),
@@ -100,17 +101,6 @@ constexpr std::uint64_t kMaxHours = 1000000ULL;  // ~114 years; keeps nanos in r
         }
         first = false;
         text += name;
-    }
-    return text;
-}
-
-[[nodiscard]] std::string comma_list(const std::vector<std::string>& items) {
-    std::string text;
-    for (const auto& item : items) {
-        if (!text.empty()) {
-            text += ',';
-        }
-        text += item;
     }
     return text;
 }
@@ -553,6 +543,19 @@ struct Invocation {
         out.attempt = attempt.value().name();
     }
     return Status::success();
+}
+
+// The default attempt of a command whose outcome depends on more than its own words.
+// The same line is a repetition only while what it looks at has not changed; after
+// that it is a new operation, which is why it is typed again.
+[[nodiscard]] std::string attempt_for(const Digest& intent, const std::vector<std::string>& looked_at) {
+    Hasher hasher;
+    hasher.update(intent.hex());
+    for (const auto& text : looked_at) {
+        hasher.update_u32(static_cast<std::uint32_t>(text.size()));
+        hasher.update(text);
+    }
+    return "auto-" + hasher.finish().hex().substr(0, 16U);
 }
 
 // A command header binds the attempt identity to the exact intent digest the
@@ -1343,7 +1346,8 @@ struct CommandOutcome {
     const std::filesystem::path directory = (*session)->store().directory();
     outcome.has_recovery = true;
     outcome.recovery = (*session)->store().recovery();
-    outcome.notes.push_back("store: " + directory.string());
+    const std::u8string text = directory.u8string();
+    outcome.notes.push_back("store: " + std::string(text.begin(), text.end()));
     return Status::success();
 }
 
@@ -1495,6 +1499,22 @@ struct CommandOutcome {
     auto session = Session::open(invocation);
     if (!session.ok()) {
         return session.status();
+    }
+    if (!invocation.have_attempt) {
+        // An evaluation answers for the facility and the exceptions it was made with.
+        ShowRequest show;
+        show.plan = request.plan;
+        if (auto shown = (*session)->coordinator().show(show); shown.ok()) {
+            std::vector<std::string> looked_at;
+            if (shown.value().facility.has_value()) {
+                looked_at.push_back(shown.value().facility->digest.hex());
+            }
+            for (const auto& grant : shown.value().plan.exceptions) {
+                looked_at.push_back(grant.digest.hex());
+            }
+            request.header.attempt =
+                AttemptId::parse(attempt_for(request.header.intent_digest, looked_at), "attempt").value();
+        }
     }
     auto result = (*session)->coordinator().evaluate(request);
     if (!result.ok()) {
@@ -1665,6 +1685,9 @@ struct CommandOutcome {
         if (!hours.ok()) {
             return hours.status();
         }
+        if (*hours == 0U) {
+            return fail(ErrorCode::InvalidArgument, "an exception needs a positive validity", "validity-hours");
+        }
         request.validity_nanos = static_cast<std::int64_t>(*hours) * kNanosPerHour;
     }
     if (auto status = apply_header(request, invocation); !status.ok()) {
@@ -1807,6 +1830,25 @@ struct CommandOutcome {
     auto session = Session::open(invocation);
     if (!session.ok()) {
         return session.status();
+    }
+    if (!invocation.have_attempt) {
+        // A window can be interrupted more than once, and each time is a recovery of
+        // its own.
+        std::vector<std::string> looked_at;
+        if (auto listed = (*session)->coordinator().list(ListRequest{}); listed.ok()) {
+            for (const auto& plan : listed.value().plans) {
+                if (!is_started(plan.phase) || plan.recovery_required) {
+                    continue;
+                }
+                ShowRequest show;
+                show.plan = plan.id;
+                if (auto shown = (*session)->coordinator().show(show); shown.ok()) {
+                    looked_at.push_back(shown.value().plan.digest.hex());
+                }
+            }
+        }
+        request.header.attempt =
+            AttemptId::parse(attempt_for(request.header.intent_digest, looked_at), "attempt").value();
     }
     auto result = (*session)->coordinator().recover(request);
     if (!result.ok()) {
@@ -2974,7 +3016,8 @@ void add_line(std::string& out, std::string_view key, const std::string& value) 
     text += "  --actor <id>         accountable operator identity (default \"" + std::string(kDefaultActor) +
             "\")\n";
     text += "  --attempt <id>       idempotency identity (default \"auto-\" plus the first 16 hex\n";
-    text += "                       characters of the intent digest of this request)\n";
+    text += "                       characters of the intent digest of this request; evaluate and\n";
+    text += "                       recover also bind what they look at)\n";
     text += "  --help, --version\n";
     text += "\n";
     text += "Commands:\n";

@@ -218,7 +218,8 @@ MC_TEST(the_lock_is_exclusive_across_processes_and_released_on_death) {
 
     Child holder = start_probe({"hold-lock", directory, "30000"});
     MC_REQUIRE(holder.valid());
-    MC_CHECK(wait_until([&directory] { return run_probe({"try-open", directory}) == 3U; }));
+    MC_CHECK(wait_until([&directory] { return std::filesystem::exists(directory + ".held"); }));
+    MC_CHECK_EQ(run_probe({"try-open", directory}), 3U);
     std::uint32_t holder_code = 0;
     MC_CHECK(holder.exited(holder_code) == false);
 
@@ -251,7 +252,8 @@ MC_TEST(a_second_writer_process_is_refused_while_the_first_holds_the_lock) {
     const std::string directory = make_temp_dir("dur-two-writers").string();
     Child holder = start_probe({"hold-lock", directory, "30000"});
     MC_REQUIRE(holder.valid());
-    MC_CHECK(wait_until([&directory] { return run_probe({"try-open", directory}) == 3U; }));
+    MC_CHECK(wait_until([&directory] { return std::filesystem::exists(directory + ".held"); }));
+    MC_CHECK_EQ(run_probe({"try-open", directory}), 3U);
     const std::uint32_t probe_exit_7 = run_probe({"write-loop", directory, "1"});
     MC_CHECK_EQ(probe_exit_7, 3U);
     holder.kill();

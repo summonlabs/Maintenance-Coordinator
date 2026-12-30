@@ -79,7 +79,7 @@ enum class RecordKind : std::uint8_t {
     FacilitySnapshot = 1,  // a complete facility model was installed
     PlanRecord = 2,        // one plan record reached a new committed state
     Commit = 3,            // the atomic commit point of a transaction
-    SnapshotMarker = 4,    // a compacted snapshot was published at a sequence
+    SnapshotMarker = 4,    // the ledger image of a snapshot; in the journal, the incarnation that writes
 };
 
 [[nodiscard]] std::string_view to_string(RecordKind kind) noexcept;

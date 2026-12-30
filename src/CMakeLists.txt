@@ -42,6 +42,10 @@ target_include_directories(maintenance_coordinator
 target_link_libraries(maintenance_coordinator PRIVATE $<BUILD_INTERFACE:mc_first_party_warnings>)
 target_compile_features(maintenance_coordinator PUBLIC cxx_std_20)
 
+# The store and the coordinator serialise on mutexes.
+find_package(Threads REQUIRED)
+target_link_libraries(maintenance_coordinator PUBLIC Threads::Threads)
+
 set_target_properties(maintenance_coordinator PROPERTIES
     OUTPUT_NAME "maintenance_coordinator"
     # The exported name is the one the documentation and every consumer uses.

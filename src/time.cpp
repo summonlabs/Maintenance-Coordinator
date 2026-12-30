@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdio>
 #include <ctime>
+#include <limits>
 #include <string>
 
 namespace mc {
@@ -159,7 +160,12 @@ bool parse_timestamp(std::string_view text, Timestamp& out) {
         return false;
     }
     const std::int64_t days = days_from_civil(year, static_cast<unsigned>(month), static_cast<unsigned>(day));
-    out = ((days * 86400) + (hour * 3600) + (minute * 60) + second) * kNanosPerSecond + nanos;
+    const std::int64_t seconds = (days * 86400) + (hour * 3600) + (minute * 60) + second;
+    constexpr std::int64_t kLastSecond = (std::numeric_limits<std::int64_t>::max)() / kNanosPerSecond;
+    if (seconds >= kLastSecond || seconds <= -kLastSecond) {
+        return false;  // outside what nanoseconds since 1970 can express: 1677 to 2262
+    }
+    out = (seconds * kNanosPerSecond) + nanos;
     return true;
 }
 

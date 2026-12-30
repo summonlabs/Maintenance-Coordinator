@@ -60,6 +60,11 @@ constexpr std::size_t kFrameHeaderBytes = 4U + 2U + 2U + 4U + 4U + kDigestBytes;
 // of the format contract, not an implementation detail.
 constexpr std::uint64_t kMaxDurableFileBytes = 512ULL * 1024ULL * 1024ULL;
 
+// The snapshot is one frame that holds the whole ledger, so it is bounded by the
+// file it fills and not by what one transaction may be.
+constexpr std::uint32_t kMaxSnapshotPayloadBytes =
+    static_cast<std::uint32_t>(kMaxDurableFileBytes - kFrameHeaderBytes);
+
 const std::wstring kExtendedPrefix{L'\\', L'\\', L'?', L'\\'};
 const std::wstring kUncPrefix{L'\\', L'\\', L'?', L'\\', L'U', L'N', L'C', L'\\'};
 const std::wstring kUncCallerPrefix{L'\\', L'\\'};
@@ -78,6 +83,13 @@ const std::wstring kUncCallerPrefix{L'\\', L'\\'};
         return kUncPrefix + text.substr(kUncCallerPrefix.size());
     }
     return kExtendedPrefix + text;
+}
+
+// A path as UTF-8, like every other text of this library.  The narrow form of a path
+// does not exist for a name the active code page cannot spell.
+[[nodiscard]] std::string path_text(const std::filesystem::path& path) {
+    const std::u8string text = path.u8string();
+    return std::string(text.begin(), text.end());
 }
 
 [[nodiscard]] Status win32_failure(std::string_view what, DWORD code) {
@@ -115,23 +127,22 @@ struct Frame {
 };
 
 [[nodiscard]] std::vector<std::uint8_t> build_frame(std::uint8_t kind, const std::vector<std::uint8_t>& body) {
-    std::vector<std::uint8_t> payload;
-    payload.reserve(body.size() + 1U);
-    payload.push_back(kind);
-    payload.insert(payload.end(), body.begin(), body.end());
+    const std::size_t payload_size = body.size() + 1U;
+    std::vector<std::uint8_t> frame(kFrameHeaderBytes + payload_size, 0U);
+    std::uint8_t* const payload = frame.data() + kFrameHeaderBytes;
+    payload[0] = kind;
+    std::copy(body.begin(), body.end(), payload + 1);
 
     Sha256 hasher;
-    hasher.update(payload.data(), payload.size());
+    hasher.update(payload, payload_size);
     const Digest digest = hasher.finish();
 
-    std::vector<std::uint8_t> frame(kFrameHeaderBytes + payload.size(), 0U);
     store_u32(frame, 0U, kJournalRecordMagic);
     store_u16(frame, 4U, kJournalFormatVersion);
     store_u16(frame, 6U, 0U);
-    store_u32(frame, 8U, static_cast<std::uint32_t>(payload.size()));
-    store_u32(frame, 12U, crc32(payload.data(), payload.size()));
+    store_u32(frame, 8U, static_cast<std::uint32_t>(payload_size));
+    store_u32(frame, 12U, crc32(payload, payload_size));
     std::memcpy(frame.data() + 16U, digest.bytes().data(), kDigestBytes);
-    std::memcpy(frame.data() + kFrameHeaderBytes, payload.data(), payload.size());
     return frame;
 }
 
@@ -238,9 +249,9 @@ private:
     if (handle == INVALID_HANDLE_VALUE) {
         const DWORD code = GetLastError();
         if (code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND) {
-            return fail(ErrorCode::IoError, "file does not exist", "io", path.filename().string());
+            return fail(ErrorCode::IoError, "file does not exist", "io", path_text(path.filename()));
         }
-        return win32_failure("failed to open " + path.filename().string(), code);
+        return win32_failure("failed to open " + path_text(path.filename()), code);
     }
     return UniqueHandle(handle);
 }
@@ -252,7 +263,7 @@ private:
     const DWORD attributes = GetFileAttributesW(native.c_str());
     if (attributes != INVALID_FILE_ATTRIBUTES) {
         if ((attributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-            return fail(ErrorCode::PathInvalid, "store path exists but is not a directory", "store", path.string());
+            return fail(ErrorCode::PathInvalid, "store path exists but is not a directory", "store", path_text(path));
         }
         return Status::success();
     }
@@ -261,7 +272,7 @@ private:
         return win32_failure("failed to inspect the store directory", code);
     }
     if (!create) {
-        return fail(ErrorCode::IoError, "store directory does not exist", "store", path.string());
+        return fail(ErrorCode::IoError, "store directory does not exist", "store", path_text(path));
     }
     // Iterating a Windows path yields the root name ("C:") and the root
     // directory as separate components; both already exist and neither can be
@@ -280,14 +291,16 @@ private:
             const DWORD create_code = GetLastError();
             if (create_code != ERROR_ALREADY_EXISTS) {
                 return fail(ErrorCode::IoError, "failed to create the store directory", "io",
-                            accumulated.string() + " (win32 error " + std::to_string(create_code) + ")");
+                            path_text(accumulated) + " (win32 error " + std::to_string(create_code) + ")");
             }
         }
     }
     return Status::success();
 }
 
-[[nodiscard]] Status read_file_bytes(const std::filesystem::path& path, std::string& out, bool& exists) {
+// Reads the file, or its first `most` bytes.
+[[nodiscard]] Status read_file_bytes(const std::filesystem::path& path, std::string& out, bool& exists,
+                                     std::uint64_t most = kMaxDurableFileBytes) {
     exists = false;
     out.clear();
     auto opened = open_file(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, OPEN_EXISTING);
@@ -300,20 +313,20 @@ private:
     UniqueHandle handle = std::move(opened).value();
     LARGE_INTEGER size{};
     if (GetFileSizeEx(handle.get(), &size) == 0) {
-        return win32_failure("failed to size " + path.filename().string(), GetLastError());
+        return win32_failure("failed to size " + path_text(path.filename()), GetLastError());
     }
     if (size.QuadPart < 0 || static_cast<std::uint64_t>(size.QuadPart) > kMaxDurableFileBytes) {
         return fail(ErrorCode::LimitExceeded, "durable file exceeds the accepted size", "io",
                     std::to_string(size.QuadPart));
     }
     exists = true;
-    out.resize(static_cast<std::size_t>(size.QuadPart));
+    out.resize(static_cast<std::size_t>(std::min(most, static_cast<std::uint64_t>(size.QuadPart))));
     std::size_t offset = 0;
     while (offset < out.size()) {
         const DWORD chunk = static_cast<DWORD>(std::min<std::size_t>(out.size() - offset, 1U << 20U));
         DWORD read = 0;
         if (ReadFile(handle.get(), out.data() + offset, chunk, &read, nullptr) == 0) {
-            return win32_failure("failed to read " + path.filename().string(), GetLastError());
+            return win32_failure("failed to read " + path_text(path.filename()), GetLastError());
         }
         if (read == 0) {
             break;
@@ -376,6 +389,11 @@ void crash_if(StoreOptions::CrashPoint configured, StoreOptions::CrashPoint poin
         detail::encode(writer, transaction.attempt->record);
     }
     writer.u64(transaction.next_plan_number);
+    // Present only when there is something to say, so that the usual record stays
+    // the one every release reads.
+    if (transaction.facility.has_value()) {
+        detail::encode(writer, *transaction.facility);
+    }
     return std::move(writer).take();
 }
 
@@ -383,6 +401,10 @@ void crash_if(StoreOptions::CrashPoint configured, StoreOptions::CrashPoint poin
     Writer writer;
     detail::encode(writer, *transaction.facility);
     writer.u64(transaction.next_plan_number);
+    if (transaction.attempt.has_value()) {
+        writer.ident(transaction.attempt->id);
+        detail::encode(writer, transaction.attempt->record);
+    }
     return std::move(writer).take();
 }
 
@@ -410,6 +432,13 @@ void crash_if(StoreOptions::CrashPoint configured, StoreOptions::CrashPoint poin
         return status;
     }
     if (!reader.fully_consumed()) {
+        FacilitySnapshot facility;
+        if (auto status = detail::decode(reader, facility); !status.ok()) {
+            return status;
+        }
+        transaction.facility = std::move(facility);
+    }
+    if (!reader.fully_consumed()) {
         return fail(ErrorCode::TrailingBytes, "plan record payload has trailing bytes", "journal");
     }
     transaction.plan = std::move(record);
@@ -426,6 +455,16 @@ void crash_if(StoreOptions::CrashPoint configured, StoreOptions::CrashPoint poin
         return status;
     }
     if (!reader.fully_consumed()) {
+        AttemptCommit commit;
+        if (auto status = reader.ident(commit.id); !status.ok()) {
+            return status;
+        }
+        if (auto status = detail::decode(reader, commit.record); !status.ok()) {
+            return status;
+        }
+        transaction.attempt = std::move(commit);
+    }
+    if (!reader.fully_consumed()) {
         return fail(ErrorCode::TrailingBytes, "facility payload has trailing bytes", "journal");
     }
     transaction.facility = std::move(snapshot);
@@ -439,6 +478,47 @@ void crash_if(StoreOptions::CrashPoint configured, StoreOptions::CrashPoint poin
     }
     if (!reader.fully_consumed()) {
         return fail(ErrorCode::TrailingBytes, "commit payload has trailing bytes", "journal");
+    }
+    return Status::success();
+}
+
+[[nodiscard]] Status decode_mutation(std::uint8_t kind, const std::vector<std::uint8_t>& body,
+                                     Transaction& transaction) {
+    if (kind == static_cast<std::uint8_t>(RecordKind::PlanRecord)) {
+        return decode_plan_payload(body, transaction);
+    }
+    if (kind == static_cast<std::uint8_t>(RecordKind::FacilitySnapshot)) {
+        return decode_facility_payload(body, transaction);
+    }
+    return fail(ErrorCode::LayoutInvalid, "journal holds a mutating record kind that cannot be applied", "journal",
+                std::to_string(kind));
+}
+
+constexpr std::string_view kIncarnationTag = "incarnation";
+
+// The marker a writing process leaves before its first transaction: which
+// incarnation of the store is writing.
+[[nodiscard]] std::vector<std::uint8_t> encode_incarnation(const IncarnationId& incarnation) {
+    Writer writer;
+    writer.blob(kIncarnationTag);
+    writer.generation(incarnation);
+    return std::move(writer).take();
+}
+
+[[nodiscard]] Status decode_incarnation(const std::vector<std::uint8_t>& body, IncarnationId& incarnation) {
+    Reader reader(body);
+    std::string tag;
+    if (auto status = reader.blob(tag); !status.ok()) {
+        return status;
+    }
+    if (tag != kIncarnationTag) {
+        return fail(ErrorCode::LayoutInvalid, "journal marker is not one this store writes", "journal");
+    }
+    if (auto status = reader.generation(incarnation); !status.ok()) {
+        return status;
+    }
+    if (!reader.fully_consumed()) {
+        return fail(ErrorCode::TrailingBytes, "journal marker has trailing bytes", "journal");
     }
     return Status::success();
 }
@@ -467,13 +547,23 @@ public:
 
     LedgerState ledger;
     RecoverySummary recovery_summary;
+    // The header of the snapshot the ledger was loaded from; it holds its digest.
+    std::string snapshot_header;
+    // Whether the journal or the snapshot names this incarnation already.
+    bool incarnation_recorded{false};
+    // Where the journal ends when a failed append has left bytes behind it.
+    std::optional<std::uint64_t> journal_end;
     mutable std::mutex mutex;
 
     [[nodiscard]] static Result<std::unique_ptr<Impl>> open_store(const StoreOptions& options);
     [[nodiscard]] Result<std::vector<std::uint8_t>> encode_ledger_image() const;
+    [[nodiscard]] Status recover_ledger();
     [[nodiscard]] Status load_snapshot();
     [[nodiscard]] Status replay_journal();
     [[nodiscard]] Status apply_transaction(const Transaction& transaction, CommitSequence sequence);
+    [[nodiscard]] Status cut_journal();
+    [[nodiscard]] Status append_transaction(const std::vector<std::uint8_t>& mutation_frame,
+                                            const std::vector<std::uint8_t>& commit_frame);
     [[nodiscard]] Status commit_locked(const Transaction& transaction);
     [[nodiscard]] Status compact_locked();
 };
@@ -485,7 +575,7 @@ Result<std::unique_ptr<Store::Impl>> Store::Impl::open_store(const StoreOptions&
     for (const auto& component : options.directory) {
         if (component == "..") {
             return fail(ErrorCode::PathTraversalRejected, "store directory contains a parent reference", "store",
-                        options.directory.string());
+                        path_text(options.directory));
         }
     }
     if (options.max_record_bytes == 0U) {
@@ -517,7 +607,7 @@ Result<std::unique_ptr<Store::Impl>> Store::Impl::open_store(const StoreOptions&
             const DWORD code = GetLastError();
             if (code == ERROR_LOCK_VIOLATION || code == ERROR_IO_PENDING) {
                 return fail(ErrorCode::LockHeld, "another process holds the single-writer lock", "store",
-                            impl->lock_path.string());
+                            path_text(impl->lock_path));
             }
             // A lock that cannot even be attempted is a lock error, not a
             // contention result: the caller must not retry it as one.
@@ -526,11 +616,25 @@ Result<std::unique_ptr<Store::Impl>> Store::Impl::open_store(const StoreOptions&
         }
     }
 
-    if (auto status = impl->load_snapshot(); !status.ok()) {
-        return status;
-    }
-    if (auto status = impl->replay_journal(); !status.ok()) {
-        return status;
+    while (true) {
+        const Status recovered = impl->recover_ledger();
+        if (options.read_only) {
+            // A writer may have published a snapshot and emptied the journal between
+            // the two reads.  What was read then belongs to no generation.
+            std::string header;
+            bool exists = false;
+            if (auto status = read_file_bytes(impl->snapshot_path, header, exists, kFrameHeaderBytes);
+                !status.ok()) {
+                return status;
+            }
+            if (header != impl->snapshot_header) {
+                continue;
+            }
+        }
+        if (!recovered.ok()) {
+            return recovered;
+        }
+        break;
     }
     impl->recovery_summary.prior_incarnation = impl->ledger.incarnation;
     impl->ledger.incarnation = impl->ledger.incarnation.next();
@@ -550,12 +654,23 @@ Result<std::vector<std::uint8_t>> Store::Impl::encode_ledger_image() const {
     return std::move(writer).take();
 }
 
+Status Store::Impl::recover_ledger() {
+    ledger = LedgerState{};
+    recovery_summary = RecoverySummary{};
+    snapshot_header.clear();
+    if (auto status = load_snapshot(); !status.ok()) {
+        return status;
+    }
+    return replay_journal();
+}
+
 Status Store::Impl::load_snapshot() {
     std::string bytes;
     bool exists = false;
     if (auto status = read_file_bytes(snapshot_path, bytes, exists); !status.ok()) {
         return status;
     }
+    snapshot_header = bytes.substr(0, kFrameHeaderBytes);
     if (!exists) {
         return Status::success();
     }
@@ -565,7 +680,7 @@ Status Store::Impl::load_snapshot() {
     Frame frame;
     bool truncated = false;
     if (auto status = read_frame(reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size(), 0U,
-                                 options.max_record_bytes, frame, truncated);
+                                 kMaxSnapshotPayloadBytes, frame, truncated);
         !status.ok()) {
         return status;
     }
@@ -660,35 +775,32 @@ Status Store::Impl::replay_journal() {
             }
             if (!already_in_snapshot) {
                 Transaction transaction;
-                if (pending_kind == static_cast<std::uint8_t>(RecordKind::PlanRecord)) {
-                    if (auto status = decode_plan_payload(pending_body, transaction); !status.ok()) {
-                        return status;
-                    }
-                } else if (pending_kind == static_cast<std::uint8_t>(RecordKind::FacilitySnapshot)) {
-                    if (auto status = decode_facility_payload(pending_body, transaction); !status.ok()) {
-                        return status;
-                    }
-                } else {
-                    return fail(ErrorCode::LayoutInvalid, "journal holds a mutating record kind that cannot be applied",
-                                "journal", std::to_string(pending_kind));
+                if (auto status = decode_mutation(pending_kind, pending_body, transaction); !status.ok()) {
+                    return status;
                 }
                 if (auto status = apply_transaction(transaction, commit.sequence); !status.ok()) {
                     return status;
                 }
                 last_applied = commit.sequence;
                 any_applied = true;
-                ++recovery_summary.journal_records_replayed;
+                // The mutation and its commit record.  What the snapshot already holds
+                // is skipped, not replayed.
+                recovery_summary.journal_records_replayed += 2U;
             }
             have_pending = false;
             pending_body.clear();
             offset = frame.next_offset;
-            ++recovery_summary.journal_records_replayed;
             continue;
         }
         if (kind == RecordKind::SnapshotMarker) {
             if (have_pending) {
                 return fail(ErrorCode::LayoutInvalid, "snapshot marker interrupts a transaction", "journal");
             }
+            IncarnationId incarnation;
+            if (auto status = decode_incarnation(frame.body, incarnation); !status.ok()) {
+                return status;
+            }
+            ledger.incarnation = std::max(ledger.incarnation, incarnation);
             offset = frame.next_offset;
             continue;
         }
@@ -768,12 +880,82 @@ Status Store::Impl::apply_transaction(const Transaction& transaction, CommitSequ
     return Status::success();
 }
 
+// Takes back what a failed append left behind the last transaction.  Until that has
+// succeeded nothing may be appended: recovery would find it in between.
+Status Store::Impl::cut_journal() {
+    if (!journal_end.has_value()) {
+        return Status::success();
+    }
+    auto opened = open_file(journal_path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                            OPEN_EXISTING);
+    if (!opened.ok()) {
+        return opened.status();
+    }
+    UniqueHandle handle = std::move(opened).value();
+    LARGE_INTEGER position{};
+    position.QuadPart = static_cast<LONGLONG>(*journal_end);
+    if (SetFilePointerEx(handle.get(), position, nullptr, FILE_BEGIN) == 0 || SetEndOfFile(handle.get()) == 0) {
+        return win32_failure("failed to take back an incomplete transaction", GetLastError());
+    }
+    if (auto status = flush_handle(handle.get()); !status.ok()) {
+        return status;
+    }
+    journal_end.reset();
+    return Status::success();
+}
+
+Status Store::Impl::append_transaction(const std::vector<std::uint8_t>& mutation_frame,
+                                       const std::vector<std::uint8_t>& commit_frame) {
+    LARGE_INTEGER size{};
+    if (GetFileSizeEx(journal_handle.get(), &size) == 0) {
+        return win32_failure("failed to size the journal", GetLastError());
+    }
+    std::vector<std::uint8_t> marker_frame;
+    if (!incarnation_recorded) {
+        marker_frame = build_frame(static_cast<std::uint8_t>(RecordKind::SnapshotMarker),
+                                   encode_incarnation(ledger.incarnation));
+    }
+    if (static_cast<std::uint64_t>(size.QuadPart) + marker_frame.size() + mutation_frame.size() +
+            commit_frame.size() >
+        kMaxDurableFileBytes) {
+        return fail(ErrorCode::LimitExceeded, "the journal is full; compact the store", "journal",
+                    std::to_string(size.QuadPart));
+    }
+    const Status written = [&]() -> Status {
+        if (auto status = write_all(journal_handle.get(), marker_frame.data(), marker_frame.size()); !status.ok()) {
+            return status;
+        }
+        if (auto status = write_all(journal_handle.get(), mutation_frame.data(), mutation_frame.size());
+            !status.ok()) {
+            return status;
+        }
+        crash_if(options.crash_point, StoreOptions::CrashPoint::AfterMutationRecord);
+        if (auto status = write_all(journal_handle.get(), commit_frame.data(), commit_frame.size()); !status.ok()) {
+            return status;
+        }
+        crash_if(options.crash_point, StoreOptions::CrashPoint::AfterCommitRecord);
+        crash_if(options.crash_point, StoreOptions::CrashPoint::BeforeFlush);
+        return options.fsync ? flush_handle(journal_handle.get()) : Status::success();
+    }();
+    if (!written.ok()) {
+        // The caller is told that nothing happened, so nothing of it may stay.
+        journal_end = static_cast<std::uint64_t>(size.QuadPart);
+        static_cast<void>(cut_journal());
+        return written;
+    }
+    incarnation_recorded = true;
+    return Status::success();
+}
+
 Status Store::Impl::commit_locked(const Transaction& transaction) {
     if (options.read_only) {
-        return fail(ErrorCode::ReadOnlyStore, "store was opened read-only", "store", directory.string());
+        return fail(ErrorCode::ReadOnlyStore, "store was opened read-only", "store", path_text(directory));
     }
     if (transaction.empty()) {
         return fail(ErrorCode::InvalidArgument, "transaction carries no mutation", "store");
+    }
+    if (auto status = cut_journal(); !status.ok()) {
+        return status;
     }
     if (!journal_handle.valid()) {
         // FILE_APPEND_DATA, not GENERIC_WRITE: a fresh handle starts at offset
@@ -806,12 +988,32 @@ Status Store::Impl::commit_locked(const Transaction& transaction) {
         mutation_body = encode_plan_payload(stamped);
     } else if (stamped.facility.has_value()) {
         mutation_kind = static_cast<std::uint8_t>(RecordKind::FacilitySnapshot);
-        mutation_body = encode_facility_payload(transaction);
+        mutation_body = encode_facility_payload(stamped);
     } else {
         return fail(ErrorCode::InvalidArgument,
                     "transaction holds an attempt or a counter without a record to store", "store");
     }
 
+    // Nothing reaches the journal that recovery would refuse: a record that cannot be
+    // read back would close the store for good.
+    if (stamped.plan.has_value()) {
+        if (auto status = stamped.plan->validate(); !status.ok()) {
+            return status;
+        }
+    }
+    if (stamped.facility.has_value()) {
+        if (auto status = stamped.facility->validate(); !status.ok()) {
+            return status;
+        }
+    }
+    if (mutation_body.size() >= options.max_record_bytes) {
+        return fail(ErrorCode::LimitExceeded, "the record is larger than the store accepts", "journal",
+                    std::to_string(mutation_body.size()));
+    }
+    Transaction read_back;
+    if (auto status = decode_mutation(mutation_kind, mutation_body, read_back); !status.ok()) {
+        return status;
+    }
     const std::vector<std::uint8_t> mutation_frame = build_frame(mutation_kind, mutation_body);
     // The transaction digest covers the payload exactly as it was framed
     // (kind byte included), so recovery can compare it with the digest the
@@ -819,11 +1021,6 @@ Status Store::Impl::commit_locked(const Transaction& transaction) {
     Sha256 hasher;
     hasher.update(mutation_frame.data() + kFrameHeaderBytes, mutation_frame.size() - kFrameHeaderBytes);
     const Digest transaction_digest = hasher.finish();
-
-    if (auto status = write_all(journal_handle.get(), mutation_frame.data(), mutation_frame.size()); !status.ok()) {
-        return status;
-    }
-    crash_if(options.crash_point, StoreOptions::CrashPoint::AfterMutationRecord);
 
     detail::CommitPayload commit;
     commit.sequence = next;
@@ -834,18 +1031,9 @@ Status Store::Impl::commit_locked(const Transaction& transaction) {
     const std::vector<std::uint8_t> commit_frame =
         build_frame(static_cast<std::uint8_t>(RecordKind::Commit), commit_writer.data());
 
-    if (auto status = write_all(journal_handle.get(), commit_frame.data(), commit_frame.size()); !status.ok()) {
+    if (auto status = append_transaction(mutation_frame, commit_frame); !status.ok()) {
         return status;
     }
-    crash_if(options.crash_point, StoreOptions::CrashPoint::AfterCommitRecord);
-    crash_if(options.crash_point, StoreOptions::CrashPoint::BeforeFlush);
-
-    if (options.fsync) {
-        if (auto status = flush_handle(journal_handle.get()); !status.ok()) {
-            return status;
-        }
-    }
-
     // The durable write has reached its commit point; only now does the
     // in-memory ledger advance, so a caller that sees a failure never sees a
     // state the disk does not have.  The in-memory record is byte-identical to
@@ -855,17 +1043,34 @@ Status Store::Impl::commit_locked(const Transaction& transaction) {
 
 Status Store::Impl::compact_locked() {
     if (options.read_only) {
-        return fail(ErrorCode::ReadOnlyStore, "store was opened read-only", "store", directory.string());
+        return fail(ErrorCode::ReadOnlyStore, "store was opened read-only", "store", path_text(directory));
+    }
+    if (auto status = cut_journal(); !status.ok()) {
+        return status;
     }
     ledger.finalize();
     auto image = encode_ledger_image();
     if (!image.ok()) {
         return image.status();
     }
+    // The journal goes once the snapshot is published, so the image has to be one that
+    // can be loaded again.
+    if (image.value().size() >= kMaxSnapshotPayloadBytes) {
+        return fail(ErrorCode::LimitExceeded, "the ledger is larger than a snapshot may be", "snapshot",
+                    std::to_string(image.value().size()));
+    }
+    {
+        LedgerState read_back;
+        Reader reader(image.value());
+        if (auto status = detail::decode(reader, read_back); !status.ok()) {
+            return status;
+        }
+    }
     const std::vector<std::uint8_t> frame =
         build_frame(static_cast<std::uint8_t>(RecordKind::SnapshotMarker), image.value());
 
-    const std::filesystem::path staged = std::filesystem::path(snapshot_path.string() + ".staged");
+    std::filesystem::path staged = snapshot_path;
+    staged += ".staged";
     {
         auto opened = open_file(staged, GENERIC_WRITE, 0, CREATE_ALWAYS);
         if (!opened.ok()) {
@@ -920,7 +1125,7 @@ Status Store::Impl::compact_locked() {
     }
     recovery_summary.snapshot_loaded = true;
     recovery_summary.snapshot_sequence = ledger.sequence;
-
+    incarnation_recorded = true;
     crash_if(options.crash_point, StoreOptions::CrashPoint::AfterSnapshotPublish);
     crash_if(options.crash_point, StoreOptions::CrashPoint::BeforeJournalTruncate);
 
@@ -978,6 +1183,7 @@ const LedgerState& Store::cached_ledger() const noexcept {
 }
 
 RecoverySummary Store::recovery() const noexcept {
+    const std::lock_guard<std::mutex> guard(impl_->mutex);
     return impl_->recovery_summary;
 }
 

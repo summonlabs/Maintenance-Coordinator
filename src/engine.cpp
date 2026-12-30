@@ -64,6 +64,36 @@ void write_targets(Writer& writer, const std::vector<TargetRef>& targets) {
     }
 }
 
+// Binds a plan to the view it is planned against.
+void bind_view(MaintenancePlan& plan, const FacilitySnapshot& facility) {
+    plan.facility_epoch = facility.facility_epoch;
+    plan.control_epoch = facility.control_epoch;
+    plan.policy_generation = facility.policy_generation;
+    plan.dependency_generation = facility.dependency_generation;
+    plan.capacity_generation = facility.capacity_generation;
+    plan.topology_generation = facility.topology_generation;
+    plan.maintenance_generation = facility.maintenance_generation;
+    plan.policy_digest = facility.policy.compute_digest();
+    plan.dependency_digest = facility.dependency_digest;
+}
+
+// What a facility model says about the intent of a plan before anything is
+// evaluated: its targets exist and its window is one the policy accepts.
+[[nodiscard]] Status check_intent(const FacilitySnapshot& facility, const MaintenanceScope& scope,
+                                  const WindowSpec& window) {
+    for (const auto& target : scope.targets()) {
+        if (!facility.knows_target(target)) {
+            return fail(ErrorCode::UnknownTarget, "the facility model does not contain this target", "plan",
+                        target.str());
+        }
+    }
+    if (window.duration_nanos() > facility.policy.max_window_duration_nanos) {
+        return fail(ErrorCode::InvalidArgument, "the requested window is longer than policy allows", "plan",
+                    std::to_string(window.duration_nanos()) + " ns");
+    }
+    return Status::success();
+}
+
 [[nodiscard]] bool phases_equal(PlanPhase lhs, PlanPhase rhs) noexcept {
     return static_cast<std::uint8_t>(lhs) == static_cast<std::uint8_t>(rhs);
 }
@@ -188,7 +218,11 @@ Digest intent_digest_of(const RecoverRequest& request) {
 
 Digest intent_digest_of(const InstallFacilityRequest& request) {
     return intent_digest("install-facility", [&request](Writer& writer) {
-        writer.digest(request.facility.digest);
+        // The digest of the content itself: the one inside the request may be missing
+        // or belong to an earlier state of the model.
+        FacilitySnapshot canonical = request.facility;
+        canonical.finalize();
+        writer.digest(canonical.digest);
         writer.u64(request.facility.revision.value());
     });
 }
@@ -384,35 +418,9 @@ public:
         return stored != nullptr ? *stored : fallback;
     }
 
-    [[nodiscard]] Status fence_against_facility(const FacilitySnapshot& facility, const MaintenancePlan& plan,
-                                                const PreconditionReport& report) const {
-        Status primary;
-        const auto differs = [&primary](bool mismatch, ErrorCode code, std::string what) {
-            if (mismatch) {
-                primary.merge(fail(code, "a generation this decision was taken against has changed",
-                                   std::move(what)));
-            }
-        };
-        differs(!(facility.control_epoch == plan.control_epoch), ErrorCode::StaleAuthority, "control-epoch");
-        differs(!(facility.policy_generation == plan.policy_generation), ErrorCode::StalePolicyGeneration,
-                "policy-generation");
-        differs(!(facility.dependency_generation == plan.dependency_generation),
-                ErrorCode::StaleDependencyGeneration, "dependency-generation");
-        differs(!(facility.capacity_generation == plan.capacity_generation), ErrorCode::StaleCapacityGeneration,
-                "capacity-generation");
-        differs(!(facility.topology_generation == plan.topology_generation), ErrorCode::StaleTopologyGeneration,
-                "topology-generation");
-        differs(!(facility.maintenance_generation == plan.maintenance_generation),
-                ErrorCode::StaleMaintenanceGeneration, "maintenance-generation");
-        differs(!(facility.facility_epoch == plan.facility_epoch), ErrorCode::StaleFacilityEpoch, "facility-epoch");
-        differs(!(facility.dependency_digest == plan.dependency_digest), ErrorCode::StaleApproval,
-                "dependency-digest");
-        if (report.plan_revision.is_set() && report.plan_revision != plan.revision) {
-            primary.merge(fail(ErrorCode::StaleRevision, "the recorded evaluation belongs to another revision",
-                               "plan", plan.id.name()));
-        }
-        return primary;
-    }
+    // Recovers one interrupted window in a transaction of its own.
+    [[nodiscard]] Result<CommandResult> recover_plan(const PlanId& id, const CommandHeader& header,
+                                                     const Digest& expected, std::optional<EngineEvent>& event);
 
     // --- commands ------------------------------------------------------------
 
@@ -486,15 +494,8 @@ Result<CommandResult> Coordinator::Impl::propose(const ProposeRequest& request,
                     "no facility model has been installed, so a plan cannot bind generations", "facility");
     }
     const FacilitySnapshot& facility = *ledger.facility;
-    for (const auto& target : request.scope.targets()) {
-        if (!facility.knows_target(target)) {
-            return fail(ErrorCode::UnknownTarget, "the facility model does not contain this target", "plan",
-                        target.str());
-        }
-    }
-    if (request.window.duration_nanos() > facility.policy.max_window_duration_nanos) {
-        return fail(ErrorCode::InvalidArgument, "the requested window is longer than policy allows", "plan",
-                    std::to_string(request.window.duration_nanos()) + " ns");
+    if (auto status = check_intent(facility, request.scope, request.window); !status.ok()) {
+        return status;
     }
 
     PlanId plan_id;
@@ -525,15 +526,7 @@ Result<CommandResult> Coordinator::Impl::propose(const ProposeRequest& request,
     plan.scope = request.scope;
     plan.scope.canonicalize();
     plan.window = request.window;
-    plan.facility_epoch = facility.facility_epoch;
-    plan.control_epoch = facility.control_epoch;
-    plan.policy_generation = facility.policy_generation;
-    plan.dependency_generation = facility.dependency_generation;
-    plan.capacity_generation = facility.capacity_generation;
-    plan.topology_generation = facility.topology_generation;
-    plan.maintenance_generation = facility.maintenance_generation;
-    plan.policy_digest = facility.policy.compute_digest();
-    plan.dependency_digest = facility.dependency_digest;
+    bind_view(plan, facility);
     plan.finalize();
 
     PlanRecord record;
@@ -603,7 +596,19 @@ Result<CommandResult> Coordinator::Impl::evaluate(const EvaluateRequest& request
                     std::string(to_string(existing->phase)));
     }
 
+    if (auto status = check_intent(facility, existing->plan.scope, existing->plan.window); !status.ok()) {
+        return status;
+    }
     PlanRecord record = *existing;
+    if (!detail::check_plan_fence(facility, record.plan, PreconditionReport{}).ok()) {
+        // The view this revision was planned against is gone.  What is evaluated now
+        // is the same intent against the current one, which is a new revision.
+        record.history.push_back(record.plan);
+        record.plan.revision = record.plan.revision.next();
+        bind_view(record.plan, facility);
+        record.plan.finalize();
+        record.evaluation.reset();
+    }
     detail::GateContext context;
     context.facility = &facility;
     context.plan = &record.plan;
@@ -640,6 +645,10 @@ Result<CommandResult> Coordinator::Impl::evaluate(const EvaluateRequest& request
     result.facility = facility;
     if (!report.satisfied) {
         result.notes.push_back("plan is blocked; every blocking condition is listed in the report");
+    }
+    if (result.plan.plan.revision != request.revision) {
+        result.notes.push_back("the facility changed since the plan was made; this is now revision " +
+                               std::to_string(result.plan.plan.revision.value()));
     }
     event = EngineEvent{report.satisfied ? "evaluated" : "blocked", record.plan.id, record.phase,
                         result.mutation.sequence, outcome, applied_at, {}};
@@ -706,12 +715,11 @@ Result<CommandResult> Coordinator::Impl::approve(const ApproveRequest& request,
         return fail(ErrorCode::ApprovalEvidenceMissing, "policy requires a second approver to witness",
                     "approval", request.plan.name());
     }
-    if (auto status = fence_against_facility(facility, existing->plan, *existing->evaluation); !status.ok()) {
+    const Timestamp now = this->now();
+    if (auto status = detail::approve_gate(facility, *existing, now); !status.ok()) {
         return status;
     }
-
     PlanRecord record = *existing;
-    const Timestamp now = this->now();
     ApprovalRecord approval;
     approval.id = ApprovalId::parse("approval-" + record.plan.id.name() + "-r" +
                                     std::to_string(record.plan.revision.value()))
@@ -839,6 +847,11 @@ Result<CommandResult> Coordinator::Impl::derive_obligations(const DeriveObligati
     record.phase = PlanPhase::PreDrain;
     record.updated_at = context.now;
     record.finalize();
+    if (detail::derive_obligation_status(record, context.now).ready_for_isolation) {
+        // Nothing has to be drained or isolated for this work.
+        record.phase = PlanPhase::Ready;
+        record.finalize();
+    }
     if (auto status = record.validate(); !status.ok()) {
         return fail(ErrorCode::InternalError, "plan record with derived obligations failed its own validation",
                     "plan", std::string(status.render()));
@@ -926,6 +939,11 @@ Result<CommandResult> Coordinator::Impl::ingest_receipt(const IngestReceiptReque
         return fail(ErrorCode::UnknownObligation, "this plan has no such obligation", "obligation",
                     request.obligation.name());
     }
+    if (stage_of(obligation->kind) == ObligationStage::Completion && !is_started(existing->phase)) {
+        return fail(ErrorCode::IllegalPhase,
+                    "the work has not begun, so nothing can be known about its completion yet", "receipt",
+                    request.receipt_id.name());
+    }
     if (const Receipt* duplicate = existing->find_receipt(request.receipt_id); duplicate != nullptr) {
         const bool identical = duplicate->obligation == request.obligation && duplicate->kind == request.kind &&
                                duplicate->evidence == request.evidence &&
@@ -980,7 +998,16 @@ Result<CommandResult> Coordinator::Impl::ingest_receipt(const IngestReceiptReque
 
     record.receipts.push_back(receipt);
     record.last_observation_sequence = request.observation_sequence;
-    if (record.recovery_required && request.kind == ReceiptKind::WorkStopObserved && record.recovery_mark.is_set() &&
+    // A window that owes a confirmed work stop is cleared by exactly that; one whose
+    // policy asks for none, by any observation of its completion.
+    const bool owes_stop = std::any_of(
+        record.obligations.obligations.begin(), record.obligations.obligations.end(),
+        [](const Obligation& owed) { return owed.kind == ObligationKind::WorkStopConfirmed; });
+    const bool answers_recovery =
+        owes_stop ? request.kind == ReceiptKind::WorkStopObserved
+                  : stage_of(obligation->kind) == ObligationStage::Completion &&
+                        request.kind == satisfying_receipt(obligation->kind);
+    if (record.recovery_required && answers_recovery && record.recovery_mark.is_set() &&
         record.recovery_mark < request.observation_sequence) {
         // Fresh evidence, newer than the state that was recovered, is the only
         // thing that clears a recovery obligation.
@@ -1081,12 +1108,8 @@ Result<CommandResult> Coordinator::Impl::grant_exception(const GrantExceptionReq
         return fail(ErrorCode::InvalidArgument, "an exception must state a justification", "exception");
     }
     for (const auto& target : request.targets) {
-        const bool covered = std::any_of(existing->plan.scope.targets().begin(), existing->plan.scope.targets().end(),
-                                         [&facility, &target](const TargetRef& scoped) {
-                                             return facility.scope_conflicts(MaintenanceScope({scoped}),
-                                                                             MaintenanceScope({target}));
-                                         });
-        if (!covered) {
+        if (!facility.scope_touches(existing->plan.scope, MaintenanceScope({target})) &&
+            !facility.serves_scope(target, existing->plan.scope)) {
             return fail(ErrorCode::ScopeViolation, "an exception may not reach outside the plan scope",
                         "exception", target.str());
         }
@@ -1166,61 +1189,8 @@ Result<CommandResult> Coordinator::Impl::begin(const BeginRequest& request, std:
         return fail(ErrorCode::AlreadyTerminal, "this plan has already reached a terminal phase", "plan",
                     existing->plan.id.name());
     }
-    if (existing->recovery_required) {
-        return fail(ErrorCode::RecoveryRequired,
-                    "this window was interrupted; it must be recovered and fresh stop evidence accepted", "plan",
-                    existing->plan.id.name());
-    }
     const Timestamp now = this->now();
-
-    // Outstanding obligations are reported before the phase gate: "drain
-    // requested is not drained" is a more useful answer than "not ready", and
-    // it is the same answer for every phase in which obligations exist.
-    const bool have_obligations = !existing->obligations.obligations.empty();
-    const ObligationStatusReport statuses =
-        have_obligations ? detail::derive_obligation_status(*existing, now) : ObligationStatusReport{};
-    if (have_obligations && !statuses.ready_for_isolation) {
-        std::string outstanding;
-        for (const auto& status : statuses.statuses) {
-            if (status.stage == ObligationStage::Completion) {
-                continue;
-            }
-            if (status.disposition == Disposition::Satisfied || status.disposition == Disposition::Waived ||
-                status.disposition == Disposition::NotApplicable) {
-                continue;
-            }
-            if (!outstanding.empty()) {
-                outstanding += ", ";
-            }
-            outstanding += status.id.name();
-        }
-        return fail(ErrorCode::ObligationsOutstanding,
-                    "pre-drain and isolation obligations are still outstanding", "plan", outstanding);
-    }
-    if (!phases_equal(existing->phase, PlanPhase::Ready)) {
-        return fail(ErrorCode::NotReady, "work may only begin from a ready plan", "plan",
-                    std::string(to_string(existing->phase)));
-    }
-    if (!existing->approval.has_value() || !existing->evaluation.has_value()) {
-        return fail(ErrorCode::NotApproved, "the plan carries no approval", "plan", existing->plan.id.name());
-    }
-    if (auto status = detail::check_approval_fence(*existing->approval, *existing->evaluation, facility);
-        !status.ok()) {
-        return status;
-    }
-    if (existing->approval->expired_at(now)) {
-        return fail(ErrorCode::StaleApproval, "the approval has expired and must be granted again", "plan",
-                    existing->plan.id.name());
-    }
-    if (now < existing->plan.window.start) {
-        return fail(ErrorCode::WindowNotOpen, "the requested window has not opened", "plan",
-                    std::to_string(existing->plan.window.start));
-    }
-    if (now > existing->plan.window.end) {
-        return fail(ErrorCode::WindowExpired, "the requested window has closed", "plan",
-                    std::to_string(existing->plan.window.end));
-    }
-
+    const ObligationStatusReport statuses = detail::derive_obligation_status(*existing, now);
     PlanRecord record = *existing;
     detail::GateContext context;
     context.facility = &facility;
@@ -1228,9 +1198,9 @@ Result<CommandResult> Coordinator::Impl::begin(const BeginRequest& request, std:
     context.record = &record;
     context.other_active_plans = active_plans(ledger);
     context.now = now;
-    const PreconditionReport fresh = detail::evaluate_preconditions(context);
-    if (!fresh.satisfied) {
-        return detail::primary_blocker(fresh);
+    PreconditionReport fresh;
+    if (auto status = detail::begin_gate(context, fresh); !status.ok()) {
+        return status;
     }
     // The recorded evaluation is deliberately left untouched: it is the document
     // the approval is bound to by digest, and overwriting it here would break
@@ -1369,6 +1339,11 @@ Result<CommandResult> Coordinator::Impl::verify_restoration(const VerifyRequest&
         return fail(ErrorCode::AlreadyTerminal, "this plan has already reached a terminal phase", "plan",
                     existing->plan.id.name());
     }
+    if (existing->recovery_required) {
+        return fail(ErrorCode::RecoveryRequired,
+                    "this window was interrupted and has not been recovered with fresh evidence", "plan",
+                    existing->plan.id.name());
+    }
     if (!phases_equal(existing->phase, PlanPhase::Verification)) {
         return fail(ErrorCode::IllegalPhase, "restoration is verified after the work is reported complete",
                     "plan", std::string(to_string(existing->phase)));
@@ -1396,8 +1371,10 @@ Result<CommandResult> Coordinator::Impl::verify_restoration(const VerifyRequest&
     report.plan_revision = record.plan.revision;
     report.verified_at = now;
     report.outstanding = statuses.outstanding(ObligationStage::Completion);
-    report.violated_protections = detail::violated_protections(facility, record.plan);
-    report.redundancy_below_requirement = detail::redundancy_below_requirement(facility, record.plan);
+    report.violated_protections =
+        detail::violated_protections(facility, record.plan, detail::PlantState::Restored);
+    report.redundancy_below_requirement =
+        detail::redundancy_below_requirement(facility, record.plan, detail::PlantState::Restored);
     report.restored = report.outstanding.empty() && report.violated_protections.empty() &&
                       report.redundancy_below_requirement.empty();
     report.finalize();
@@ -1480,52 +1457,12 @@ Result<CommandResult> Coordinator::Impl::complete(const CompleteRequest& request
         return fail(ErrorCode::AlreadyTerminal, "this plan has already reached a terminal phase", "plan",
                     existing->plan.id.name());
     }
-    if (existing->recovery_required) {
-        return fail(ErrorCode::RecoveryRequired,
-                    "this window was interrupted and has not been recovered with fresh evidence", "plan",
-                    existing->plan.id.name());
-    }
-    if (!phases_equal(existing->phase, PlanPhase::Restore)) {
-        return fail(ErrorCode::IllegalPhase, "completion follows a verified restoration", "plan",
-                    std::string(to_string(existing->phase)));
-    }
-    if (!existing->approval.has_value() || !existing->evaluation.has_value()) {
-        return fail(ErrorCode::NotApproved, "the plan carries no approval", "plan", existing->plan.id.name());
-    }
-    if (auto status = detail::check_approval_fence(*existing->approval, *existing->evaluation, facility);
-        !status.ok()) {
+    const Timestamp now = this->now();
+    if (auto status = detail::complete_gate(facility, *existing, now); !status.ok()) {
         return status;
     }
-
     PlanRecord record = *existing;
-    const Timestamp now = this->now();
-    if (existing->approval->expired_at(now)) {
-        return fail(ErrorCode::StaleApproval, "the approval expired before completion; grant a new one", "plan",
-                    record.plan.id.name());
-    }
     const ObligationStatusReport statuses = detail::derive_obligation_status(record, now);
-    if (!statuses.ready_for_completion) {
-        std::string outstanding;
-        for (const auto& status : statuses.statuses) {
-            if (status.disposition == Disposition::Satisfied || status.disposition == Disposition::Waived ||
-                status.disposition == Disposition::NotApplicable) {
-                continue;
-            }
-            if (!outstanding.empty()) {
-                outstanding += ", ";
-            }
-            outstanding += status.id.name();
-        }
-        return fail(ErrorCode::ObligationsOutstanding,
-                    "completion evidence is missing: obligations remain outstanding", "plan", outstanding);
-    }
-    const std::vector<ProtectionId> protections = detail::violated_protections(facility, record.plan);
-    if (!protections.empty()) {
-        return fail(ErrorCode::ProtectedObligationViolated,
-                    "a protected obligation is still violated, so the window cannot complete", "plan",
-                    record.plan.id.name());
-    }
-
     CompletionReport report;
     report.plan = record.plan.id;
     report.plan_revision = record.plan.revision;
@@ -1594,40 +1531,11 @@ Result<CommandResult> Coordinator::Impl::cancel(const CancelRequest& request, st
         return fail(ErrorCode::AlreadyTerminal, "this plan has already reached a terminal phase", "plan",
                     existing->plan.id.name());
     }
-    const bool before_work = phases_equal(existing->phase, PlanPhase::Proposed) ||
-                             phases_equal(existing->phase, PlanPhase::Evaluating) ||
-                             phases_equal(existing->phase, PlanPhase::Blocked) ||
-                             phases_equal(existing->phase, PlanPhase::Approved) ||
-                             phases_equal(existing->phase, PlanPhase::PreDrain) ||
-                             phases_equal(existing->phase, PlanPhase::Ready);
-    if (!before_work && !phases_equal(existing->phase, PlanPhase::Restore)) {
-        return fail(ErrorCode::IllegalPhase,
-                    "work has started; record the stop and verify restoration before cancelling", "plan",
-                    std::string(to_string(existing->phase)));
-    }
-
-    PlanRecord record = *existing;
     const Timestamp now = this->now();
-    if (phases_equal(existing->phase, PlanPhase::Restore)) {
-        // Cancelling a window that already touched the plant is only allowed
-        // once the facility is demonstrably back in its protected posture.
-        if (!ledger.facility.has_value()) {
-            return fail(ErrorCode::MissingGeneration, "no facility model has been installed", "facility");
-        }
-        const FacilitySnapshot& facility = *ledger.facility;
-        const ObligationStatusReport statuses = detail::derive_obligation_status(record, now);
-        if (!statuses.ready_for_completion) {
-            return fail(ErrorCode::RestorationOutstanding,
-                        "the facility has not been restored, so this window cannot be cancelled", "plan",
-                        record.plan.id.name());
-        }
-        if (!detail::violated_protections(facility, record.plan).empty()) {
-            return fail(ErrorCode::ProtectedObligationViolated,
-                        "a protected obligation is still violated, so the window cannot be cancelled", "plan",
-                        record.plan.id.name());
-        }
+    if (auto status = detail::cancel_gate(ledger.facility, *existing, now); !status.ok()) {
+        return status;
     }
-
+    PlanRecord record = *existing;
     record.phase = PlanPhase::Cancelled;
     record.updated_at = now;
     ProgressEvent cancelled;
@@ -1673,6 +1581,8 @@ Result<CommandResult> Coordinator::Impl::recover(const RecoverRequest& request, 
     }
 
     const LedgerState& ledger = store_->cached_ledger();
+    std::vector<PlanId> interrupted;
+    std::string note = "no plan requires recovery";
     const PlanRecord* target = nullptr;
     if (!request.plan.empty()) {
         // Recovery deliberately does not name a revision: it is the operation
@@ -1681,51 +1591,59 @@ Result<CommandResult> Coordinator::Impl::recover(const RecoverRequest& request, 
         if (target == nullptr) {
             return fail(ErrorCode::UnknownPlan, "no such plan", "plan", request.plan.name());
         }
+        if (is_started(target->phase) && !target->recovery_required) {
+            interrupted.push_back(request.plan);
+        }
+        note = target->recovery_required ? "this window is already waiting for fresh evidence"
+                                         : "this plan is not in flight, so no recovery is required";
     } else {
-        std::size_t others = 0;
+        // Every window in flight.  One that already waits for fresh evidence is left
+        // alone: a second mark would only outdate evidence that has arrived since.
         for (const auto& entry : ledger.plans) {
-            if (!is_started(entry.second.phase)) {
-                continue;
+            if (is_started(entry.second.phase) && !entry.second.recovery_required) {
+                interrupted.push_back(entry.first);
             }
-            if (target == nullptr) {
-                target = &entry.second;
-            } else {
-                ++others;
-            }
-        }
-        if (target == nullptr) {
-            CommandResult result = base_result();
-            result.mutation.intent_digest = expected;
-            result.mutation.sequence = ledger.sequence;
-            result.mutation.outcome_digest = detail::ledger_outcome_digest("recover", ledger);
-            result.mutation.applied_at = this->now();
-            result.notes.push_back("no plan requires recovery");
-            if (ledger.facility.has_value()) {
-                result.facility = ledger.facility;
-            }
-            return result;
-        }
-        if (others > 0) {
-            // More than one plan is in flight; recovery is applied to one plan
-            // per command, and the caller repeats with an explicit identity.
         }
     }
-    if (is_terminal(target->phase) || !is_started(target->phase)) {
+    if (interrupted.empty()) {
         CommandResult result = base_result();
         result.mutation.intent_digest = expected;
         result.mutation.sequence = ledger.sequence;
         result.mutation.outcome_digest = detail::ledger_outcome_digest("recover", ledger);
         result.mutation.applied_at = this->now();
-        result.has_plan = true;
-        result.plan = *target;
-        result.notes.push_back("this plan is not in flight, so no recovery is required");
-        result.obligations = detail::derive_obligation_status(*target, this->now());
+        result.notes.push_back(note);
+        if (target != nullptr) {
+            result.has_plan = true;
+            result.plan = *target;
+            result.obligations = detail::derive_obligation_status(*target, this->now());
+        }
         if (ledger.facility.has_value()) {
             result.facility = ledger.facility;
         }
         return result;
     }
+    // Each window is a transaction of its own.  The attempt is recorded with the last
+    // one, so a repetition after an interruption finds the windows that are left.
+    std::string recovered;
+    for (std::size_t index = 0; index + 1U < interrupted.size(); ++index) {
+        auto one = recover_plan(interrupted[index], CommandHeader{}, expected, event);
+        if (!one.ok()) {
+            return one;
+        }
+        recovered += (recovered.empty() ? "" : ", ") + interrupted[index].name();
+    }
+    auto last = recover_plan(interrupted.back(), request.header, expected, event);
+    if (last.ok() && !recovered.empty()) {
+        last.value().notes.push_back("also recovered: " + recovered);
+    }
+    return last;
+}
 
+Result<CommandResult> Coordinator::Impl::recover_plan(const PlanId& id, const CommandHeader& header,
+                                                      const Digest& expected,
+                                                      std::optional<EngineEvent>& event) {
+    const LedgerState& ledger = store_->cached_ledger();
+    const PlanRecord* target = ledger.find_plan(id);
     const Timestamp now = this->now();
     PlanRecord record = *target;
     RecoveryReport report;
@@ -1742,7 +1660,9 @@ Result<CommandResult> Coordinator::Impl::recover(const RecoverRequest& request, 
         report.notes.push_back("verification or restoration was in flight; outstanding evidence is re-checked");
     }
     record.recovery_required = true;
-    record.recovery_mark = record.last_observation_sequence;
+    // Without any evidence so far, every observation is newer than what is known.
+    record.recovery_mark = record.last_observation_sequence.is_set() ? record.last_observation_sequence
+                                                                     : ObservationSequence::from_value(0U);
     record.updated_at = now;
     record.finalize();
     const ObligationStatusReport statuses = detail::derive_obligation_status(record, now);
@@ -1757,7 +1677,7 @@ Result<CommandResult> Coordinator::Impl::recover(const RecoverRequest& request, 
     }
     Digest outcome;
     Timestamp applied_at = 0;
-    auto committed = commit_plan(record, request.header, expected, "recover", 0, outcome, applied_at);
+    auto committed = commit_plan(record, header, expected, "recover", 0, outcome, applied_at);
     if (!committed.ok()) {
         return committed.status();
     }
@@ -1873,7 +1793,13 @@ Result<CommandResult> Coordinator::explain(const ExplainRequest& request) const 
     result.obligations = detail::derive_obligation_status(*record, impl_->now());
     if (ledger.facility.has_value()) {
         result.facility = ledger.facility;
-        result.explanation = detail::build_explanation(*ledger.facility, *record, impl_->now());
+        detail::GateContext context;
+        context.facility = &*ledger.facility;
+        context.plan = &record->plan;
+        context.record = record;
+        context.other_active_plans = impl_->active_plans(ledger);
+        context.now = impl_->now();
+        result.explanation = detail::build_explanation(context);
     } else {
         Explanation explanation;
         explanation.plan = record->plan.id;

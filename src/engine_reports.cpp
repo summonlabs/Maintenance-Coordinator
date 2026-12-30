@@ -21,7 +21,10 @@ void add_reason(Explanation& explanation, std::string text) {
 
 }  // namespace
 
-Explanation build_explanation(const FacilitySnapshot& facility, const PlanRecord& record, Timestamp now) {
+Explanation build_explanation(const GateContext& context) {
+    const FacilitySnapshot& facility = *context.facility;
+    const PlanRecord& record = *context.record;
+    const Timestamp now = context.now;
     Explanation explanation;
     explanation.plan = record.plan.id;
     explanation.revision = record.plan.revision;
@@ -102,7 +105,10 @@ Explanation build_explanation(const FacilitySnapshot& facility, const PlanRecord
     }
     if (has_approval && !fence_clear) {
         add_reason(explanation, "the approval no longer describes the facility it was granted against");
-        explanation.next_steps.push_back("evaluate and approve again");
+        explanation.next_steps.push_back(is_started(record.phase)
+                                             ? "restore the facility and cancel: an approval is not renewed once "
+                                               "work has begun"
+                                             : "cancel this plan and propose the work again");
     }
     for (const auto& status : statuses.statuses) {
         if (status.disposition == Disposition::Failed) {
@@ -114,15 +120,12 @@ Explanation build_explanation(const FacilitySnapshot& facility, const PlanRecord
     explanation.can_evaluate = record.phase == PlanPhase::Proposed || record.phase == PlanPhase::Evaluating ||
                                record.phase == PlanPhase::Blocked;
     explanation.can_approve = record.phase == PlanPhase::Evaluating && !has_approval &&
-                              record.evaluation.has_value() && record.evaluation->satisfied;
-    explanation.can_begin = record.phase == PlanPhase::Ready && fence_clear && statuses.ready_for_isolation &&
-                            !record.recovery_required && window_open;
-    explanation.can_complete = record.phase == PlanPhase::Restore && fence_clear &&
-                               statuses.ready_for_completion && !record.recovery_required;
-    explanation.can_cancel = record.phase == PlanPhase::Proposed || record.phase == PlanPhase::Evaluating ||
-                             record.phase == PlanPhase::Blocked || record.phase == PlanPhase::Approved ||
-                             record.phase == PlanPhase::PreDrain || record.phase == PlanPhase::Ready ||
-                             (record.phase == PlanPhase::Restore && statuses.ready_for_completion);
+                              record.evaluation.has_value() && record.evaluation->satisfied &&
+                              approve_gate(facility, record, now).ok();
+    PreconditionReport fresh;
+    explanation.can_begin = begin_gate(context, fresh).ok();
+    explanation.can_complete = complete_gate(facility, record, now).ok();
+    explanation.can_cancel = cancel_gate(facility, record, now).ok();
     explanation.finalize();
     return explanation;
 }

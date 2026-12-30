@@ -145,7 +145,7 @@ struct CancelRequest {
 
 struct RecoverRequest {
     CommandHeader header;
-    PlanId plan;  // empty means: every plan that needs recovery
+    PlanId plan;  // empty means: every plan that needs recovery, one transaction each
 };
 
 struct ExplainRequest {
@@ -237,7 +237,7 @@ struct CommandResult {
 };
 
 // Observability.  Events are emitted after the coordinator lock is released,
-// so a sink must not call back into the same Coordinator.
+// so a sink may call back into the same Coordinator.
 struct EngineEvent {
     std::string name;
     PlanId plan;

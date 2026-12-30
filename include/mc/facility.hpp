@@ -16,6 +16,7 @@
 #define MC_FACILITY_HPP
 
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -75,10 +76,22 @@ struct Headroom {
     std::int64_t available_units{0};
     std::int64_t required_units{0};
 
-    [[nodiscard]] bool satisfies(std::int64_t margin_units) const noexcept {
-        return measured && (available_units - required_units) >= margin_units;
+    [[nodiscard]] bool satisfies(std::int64_t floor) const noexcept {
+        return measured && margin_units() >= floor;
     }
-    [[nodiscard]] std::int64_t margin_units() const noexcept { return available_units - required_units; }
+    // Saturates: a margin that does not fit is the largest one that does, and never
+    // one of the other sign.
+    [[nodiscard]] std::int64_t margin_units() const noexcept {
+        constexpr std::int64_t largest = (std::numeric_limits<std::int64_t>::max)();
+        constexpr std::int64_t smallest = (std::numeric_limits<std::int64_t>::min)();
+        if (required_units < 0 && available_units > largest + required_units) {
+            return largest;
+        }
+        if (required_units > 0 && available_units < smallest + required_units) {
+            return smallest;
+        }
+        return available_units - required_units;
+    }
 
     [[nodiscard]] friend bool operator==(const Headroom&, const Headroom&) noexcept = default;
 };
@@ -301,13 +314,25 @@ public:
     // when they share a target or when one contains the other.
     [[nodiscard]] bool scope_conflicts(const MaintenanceScope& a, const MaintenanceScope& b) const;
 
+    // The wider relation that decides whether an incident, a blackout, a protection or
+    // another window concerns a scope: a site is also touched by what happens to the
+    // power, the cooling and the fabric that serve it, and they by what happens to it.
+    [[nodiscard]] bool scope_touches(const MaintenanceScope& a, const MaintenanceScope& b) const;
+
+    // Whether the target is a power domain, a cooling zone or a fabric segment that the
+    // preconditions of this scope are evaluated against.
+    [[nodiscard]] bool serves_scope(const TargetRef& plant, const MaintenanceScope& scope) const;
+
     // Does any blackout / incident / protected obligation touch the scope?
     [[nodiscard]] std::vector<BlackoutId> blackouts_covering(const MaintenanceScope& scope, const WindowSpec& window) const;
     [[nodiscard]] std::vector<IncidentId> incidents_covering(const MaintenanceScope& scope, bool active_only) const;
     [[nodiscard]] std::vector<ProtectionId> protections_covering(const MaintenanceScope& scope) const;
 
+    [[nodiscard]] friend bool operator==(const FacilitySnapshot&, const FacilitySnapshot&) noexcept = default;
+
 private:
     [[nodiscard]] bool target_covers(const TargetRef& outer, const TargetRef& inner) const;
+    [[nodiscard]] bool site_serves(const TargetRef& site, const TargetRef& plant) const;
 };
 
 }  // namespace mc

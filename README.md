@@ -89,7 +89,8 @@ Proposed ──evaluate──▶ Evaluating ──approve──▶ Approved ─�
                                                                                      restoration is proven)──▶ Cancelled
 
 Blocked is reachable from Proposed/Evaluating/Blocked by an unsatisfied precondition and is
-re-entered through evaluate. Blocked is not terminal.
+re-entered through evaluate. Blocked is not terminal. Evaluating a plan after the facility model was
+replaced makes a new revision of it, bound to the current view.
 ```
 
 The invariants this state machine enforces, each with a test that fails if it stops holding:
@@ -104,6 +105,8 @@ The invariants this state machine enforces, each with a test that fails if it st
   completed obligations *and* a verified restoration.
 * **Completion requires evidence.** `complete` refuses while any obligation is outstanding, while a
   protected obligation is violated, or while the approval no longer describes the facility.
+* **Completion evidence is about the work.** An observation that belongs to the completion of a window
+  is refused until the work has begun.
 * **Cancellation after work has started requires restoration.** An interrupted window can only be
   cancelled once the facility is demonstrably back in its protected posture.
 * **A process exit is not authoritative completion.** A window that was in flight when the process
@@ -157,7 +160,7 @@ or fails. A failure is either **hard** (a safety interlock: never waivable, alwa
 | `PowerHeadroomInsufficient` | power headroom below policy, **or not measured at all** | no |
 | `CoolingHeadroomInsufficient` | cooling headroom below policy, **or not measured at all** | no |
 | `ServiceClassViolation` | invasive work on a mission-critical asset without a high risk class | no |
-| `ConcurrentMaintenanceConflict` | another plan already holds an overlapping scope | yes |
+| `ConcurrentMaintenanceConflict` | another plan already holds an overlapping scope, or other plans hold every window the policy allows on a rack | yes |
 
 Redundancy is computed, not asserted: the surviving units of every redundancy group in scope are
 the observed units minus the capacity of the scoped member assets, compared against the group's own
@@ -189,12 +192,13 @@ restore, cooling restore, traffic restore, redundancy restore), plus the verific
 The only way a policy condition may be set aside is an `ExceptionGrant`, which is:
 
 * **explicit** — it names the conditions it waives by error code;
-* **scoped** — its targets must lie inside the plan scope (`ScopeViolation` otherwise);
+* **scoped** — its targets must lie inside the plan scope, or be the site, power domain, cooling
+  zone or fabric segment that serves it (`ScopeViolation` otherwise);
 * **attributable** — a named grantor and a non-empty justification;
 * **expiring** — a positive validity period, checked at every gate;
 * **bounded** — an attempt to waive anything outside the waivable set is refused with
   `HardInterlock`, and an exception can never cover a hard safety interlock, a protected
-  obligation with `hard_interlock`, an invalid lifecycle state, or a concurrent-window conflict.
+  obligation, an invalid lifecycle state, or a concurrent-window conflict.
 
 Granting an exception changes the evaluation, so it is only accepted before approval; the plan must
 be re-evaluated and re-approved for the waiver to take effect, and the approval records which
@@ -229,6 +233,9 @@ only the journal records whose sequence is strictly greater than the snapshot's,
   enum is rejected with a specific code;
 * exactly one generation is authoritative after recovery: partially committed states are never
   merged, and replayed records never rewind a plan.
+
+A record the store could not read back is refused before it is written, and an append that fails is
+taken back before the next one.
 
 Recovery also advances the process incarnation, and reports how many records were replayed, how
 many transactions were discarded, how many bytes were truncated. A read-only open takes no lock and
@@ -295,7 +302,8 @@ executing. A command that has already been applied is answered from the durable 
 after a dropped response is safe. The same attempt identity with a *different* intent is refused
 with `ReplayIntentMismatch`, and a tampered intent digest is refused before anything else happens.
 The command line tool derives the attempt identity from the intent digest when none is given, so
-running the same command line twice applies once.
+running the same command line twice applies once. `evaluate` and `recover` also bind the state they look
+at: asked again after the facility, the exceptions or the window has changed, they are a new operation.
 
 ## 12. Command line tool
 
@@ -321,7 +329,7 @@ global:  --store <dir>   --read-only   --json   --now <rfc3339>   --actor <id>  
 | `verify-restoration` | verify the maintenance outcome and move to restoration |
 | `complete` | close the window with evidence |
 | `cancel` | cancel (before work, or after restoration is proven) |
-| `recover [--plan <id>]` | recover an interrupted window; forces restoration and requires fresh evidence |
+| `recover [--plan <id>]` | recover an interrupted window, or every window in flight; forces restoration and requires fresh evidence |
 | `explain` / `show` / `list` | read-only: explanation, full record, summaries |
 | `audit` | list the durable journal framing |
 | `compact` | publish a verified snapshot and truncate the replayed journal |
@@ -461,7 +469,8 @@ CMake 4.3.2, Ninja) on the release commit. Nothing here is projected or extrapol
 and build with **zero first-party warnings**, with `/W4 /WX`, `/permissive-`, `/utf-8`,
 `/Zc:__cplusplus` and `/Zc:preprocessor` in force for the library, the tool and the tests.
 
-**Test suites.** Eight `ctest` entries, every case passing in Debug, Release and the sanitizer
+**Test suites.** Twelve `ctest` entries: the four `test_contract_*` programs hold the library and the
+tool to this document, and the eight below were part of the first release, every case passing in Debug, Release and the sanitizer
 build:
 
 | Suite | Cases | Checks | Kind |

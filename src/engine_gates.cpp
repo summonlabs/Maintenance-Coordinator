@@ -9,6 +9,9 @@
 #include "engine_internal.hpp"
 
 #include <algorithm>
+#include <iterator>
+#include <map>
+#include <optional>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -48,9 +51,15 @@ namespace {
     }
 }
 
-[[nodiscard]] std::uint32_t scoped_capacity(const FacilitySnapshot& facility, const RedundancyGroup& group,
-                                            const std::vector<AssetId>& scoped) {
-    std::uint32_t removed = 0;
+// The units of a group that are out of service.  Summed in 64 bits: a sum that
+// wraps would remove nothing.
+[[nodiscard]] std::uint64_t scoped_capacity(const FacilitySnapshot& facility, const RedundancyGroup& group,
+                                            const std::vector<AssetId>& scoped, const MaintenancePlan& plan,
+                                            PlantState state) {
+    std::uint64_t removed = 0;
+    if (state == PlantState::Restored && plan.activity != MaintenanceActivity::Decommission) {
+        return removed;
+    }
     for (const auto& member : group.members) {
         if (!std::binary_search(scoped.begin(), scoped.end(), member)) {
             continue;
@@ -60,6 +69,76 @@ namespace {
         }
     }
     return removed;
+}
+
+[[nodiscard]] std::uint32_t surviving_units(std::uint32_t observed, std::uint64_t removed) noexcept {
+    return observed > removed ? static_cast<std::uint32_t>(observed - removed) : 0U;
+}
+
+// The targets of an incident, a blackout or a protection that the scope touches.
+// A record without targets is about the whole facility: every target of the scope.
+[[nodiscard]] std::vector<TargetRef> touched_targets(const FacilitySnapshot& facility,
+                                                     const std::vector<TargetRef>& targets,
+                                                     const MaintenanceScope& scope) {
+    if (targets.empty()) {
+        return scope.targets();
+    }
+    std::vector<TargetRef> touched;
+    std::copy_if(targets.begin(), targets.end(), std::back_inserter(touched), [&](const TargetRef& target) {
+        return facility.scope_touches(MaintenanceScope({target}), scope);
+    });
+    return touched;
+}
+
+[[nodiscard]] std::vector<RackId> racks_of(const FacilitySnapshot& facility, const MaintenanceScope& scope) {
+    std::vector<RackId> racks;
+    for (const auto& id : facility.assets_in_scope(scope)) {
+        if (const AssetRecord* asset = facility.find_asset(id); asset != nullptr) {
+            racks.push_back(asset->rack);
+        }
+    }
+    std::sort(racks.begin(), racks.end());
+    racks.erase(std::unique(racks.begin(), racks.end()), racks.end());
+    return racks;
+}
+
+// The obligations of the given stages that still wait for evidence, by name.
+[[nodiscard]] std::string outstanding_names(const ObligationStatusReport& statuses, bool with_completion) {
+    std::string names;
+    for (const auto& status : statuses.statuses) {
+        if ((status.stage == ObligationStage::Completion && !with_completion) ||
+            status.disposition == Disposition::Satisfied || status.disposition == Disposition::Waived ||
+            status.disposition == Disposition::NotApplicable) {
+            continue;
+        }
+        if (!names.empty()) {
+            names += ", ";
+        }
+        names += status.id.name();
+    }
+    return names;
+}
+
+// Success once every obligation has its evidence and the plant is back at the
+// redundancy its groups and its protections require.
+[[nodiscard]] Status restored_gate(const FacilitySnapshot& facility, const PlanRecord& record,
+                                   const ObligationStatusReport& statuses, ErrorCode outstanding,
+                                   std::string_view meaning) {
+    if (!statuses.ready_for_completion) {
+        return fail(outstanding, std::string(meaning), "plan", outstanding_names(statuses, true));
+    }
+    Status primary;
+    for (const auto& protection : violated_protections(facility, record.plan, PlantState::Restored)) {
+        primary.merge(fail(ErrorCode::ProtectedObligationViolated,
+                           "a protected obligation is still violated after the work", "protected-obligation",
+                           protection.name()));
+    }
+    for (const auto& group : redundancy_below_requirement(facility, record.plan, PlantState::Restored)) {
+        primary.merge(fail(ErrorCode::RedundancyInsufficient,
+                           "redundancy has not been restored to its protected level", "redundancy-group",
+                           group.name()));
+    }
+    return primary;
 }
 
 [[nodiscard]] bool is_invasive(MaintenanceActivity activity) noexcept {
@@ -112,7 +191,7 @@ namespace {
 
 struct PendingCondition {
     ConditionResult result;
-    TargetRef target;
+    std::vector<TargetRef> targets;  // a waiver has to cover all of them
 };
 
 [[nodiscard]] ConditionResult make_condition(ErrorCode code, bool satisfied, bool hard, bool waivable,
@@ -122,7 +201,7 @@ struct PendingCondition {
     condition.condition = code;
     condition.satisfied = satisfied;
     condition.hard = hard;
-    condition.waivable = waivable && !hard;
+    condition.waivable = waivable && !hard && is_waivable_condition(code);
     condition.measured = measured;
     condition.subject = target.str();
     condition.detail = std::move(detail);
@@ -137,7 +216,8 @@ struct PendingCondition {
 // Redundancy and protection
 // ---------------------------------------------------------------------------
 
-RedundancyView redundancy_after_maintenance(const FacilitySnapshot& facility, const MaintenancePlan& plan) {
+RedundancyView redundancy_after_maintenance(const FacilitySnapshot& facility, const MaintenancePlan& plan,
+                                            PlantState state) {
     RedundancyView view;
     const std::vector<AssetId> scoped = facility.assets_in_scope(plan.scope);
     for (const auto& group_id : facility.redundancy_groups_in_scope(plan.scope)) {
@@ -148,8 +228,9 @@ RedundancyView redundancy_after_maintenance(const FacilitySnapshot& facility, co
         RedundancyView::Group entry;
         entry.id = group->id;
         entry.observed_units = group->observed_available_units;
-        entry.removed_units = scoped_capacity(facility, *group, scoped);
-        entry.surviving_units = entry.observed_units > entry.removed_units ? entry.observed_units - entry.removed_units : 0U;
+        const std::uint64_t removed = scoped_capacity(facility, *group, scoped, plan, state);
+        entry.surviving_units = surviving_units(entry.observed_units, removed);
+        entry.removed_units = entry.observed_units - entry.surviving_units;
         entry.required_units = group->required_units;
         view.groups.push_back(entry);
     }
@@ -159,10 +240,10 @@ RedundancyView redundancy_after_maintenance(const FacilitySnapshot& facility, co
 }
 
 std::vector<RedundancyGroupId> redundancy_below_requirement(const FacilitySnapshot& facility,
-                                                            const MaintenancePlan& plan) {
+                                                            const MaintenancePlan& plan, PlantState state) {
     std::vector<RedundancyGroupId> result;
-    const std::uint32_t margin = facility.policy.min_redundancy_margin_units;
-    for (const auto& group : redundancy_after_maintenance(facility, plan).groups) {
+    const std::uint64_t margin = facility.policy.min_redundancy_margin_units;
+    for (const auto& group : redundancy_after_maintenance(facility, plan, state).groups) {
         if (group.surviving_units < group.required_units + margin) {
             result.push_back(group.id);
         }
@@ -172,7 +253,8 @@ std::vector<RedundancyGroupId> redundancy_below_requirement(const FacilitySnapsh
     return result;
 }
 
-std::vector<ProtectionId> violated_protections(const FacilitySnapshot& facility, const MaintenancePlan& plan) {
+std::vector<ProtectionId> violated_protections(const FacilitySnapshot& facility, const MaintenancePlan& plan,
+                                               PlantState state) {
     std::vector<ProtectionId> result;
     const std::vector<AssetId> scoped = facility.assets_in_scope(plan.scope);
     for (const auto& protection_id : facility.protections_covering(plan.scope)) {
@@ -205,10 +287,8 @@ std::vector<ProtectionId> violated_protections(const FacilitySnapshot& facility,
                                         ? protection.required_units - protection.tolerance_units
                                         : 0U;
         for (const RedundancyGroup* group : relevant) {
-            const std::uint32_t removed = scoped_capacity(facility, *group, scoped);
-            const std::uint32_t surviving =
-                group->observed_available_units > removed ? group->observed_available_units - removed : 0U;
-            if (surviving < floor) {
+            const std::uint64_t removed = scoped_capacity(facility, *group, scoped, plan, state);
+            if (surviving_units(group->observed_available_units, removed) < floor) {
                 result.push_back(protection.id);
                 break;
             }
@@ -250,7 +330,10 @@ PreconditionReport evaluate_preconditions(const GateContext& context) {
 
     std::vector<PendingCondition> pending;
     const auto add = [&pending](ConditionResult condition, TargetRef target) {
-        pending.push_back(PendingCondition{std::move(condition), std::move(target)});
+        pending.push_back(PendingCondition{std::move(condition), {std::move(target)}});
+    };
+    const auto add_touching = [&pending](ConditionResult condition, std::vector<TargetRef> targets) {
+        pending.push_back(PendingCondition{std::move(condition), std::move(targets)});
     };
 
     // --- protected obligations (hard by default) -----------------------------
@@ -259,20 +342,22 @@ PreconditionReport evaluate_preconditions(const GateContext& context) {
                                         [&protection_id](const ProtectedObligation& protection) {
                                             return protection.id == protection_id;
                                         });
-        const TargetRef target =
-            found == facility.protected_obligations.end() || found->targets.empty()
-                ? TargetRef{}
-                : found->targets.front();
+        std::vector<TargetRef> touched =
+            found == facility.protected_obligations.end()
+                ? std::vector<TargetRef>{}
+                : touched_targets(facility, found->targets, plan.scope);
+        const TargetRef target = touched.empty() ? TargetRef{} : touched.front();
         const std::string description =
             found == facility.protected_obligations.end() ? std::string{} : found->description;
-        add(make_condition(ErrorCode::ProtectedObligationViolated, false,
+        add_touching(make_condition(ErrorCode::ProtectedObligationViolated, false,
                            found == facility.protected_obligations.end() ? true : found->hard_interlock, true, target,
-                           "maintenance removes redundancy that the protected obligation requires: " + description,
+                           "maintenance removes redundancy that protected obligation " + protection_id.name() +
+                               " requires: " + description,
                            0, found == facility.protected_obligations.end()
                                   ? 0
                                   : static_cast<std::int64_t>(found->required_units),
                            true),
-            target);
+            std::move(touched));
     }
 
     // --- active incidents -----------------------------------------------------
@@ -284,10 +369,13 @@ PreconditionReport evaluate_preconditions(const GateContext& context) {
         if (found == facility.incidents.end()) {
             continue;
         }
-        const TargetRef target = found->targets.empty() ? TargetRef{} : found->targets.front();
-        add(make_condition(ErrorCode::ActiveIncident, false, found->hard_block, true, target,
-                           "an incident is active in this scope: " + found->summary, 0, 0, true),
-            target);
+        std::vector<TargetRef> touched = touched_targets(facility, found->targets, plan.scope);
+        const TargetRef target = touched.empty() ? TargetRef{} : touched.front();
+        add_touching(make_condition(ErrorCode::ActiveIncident, false, found->hard_block, true, target,
+                                    "incident " + incident_id.name() + " is active in this scope: " +
+                                        found->summary,
+                                    0, 0, true),
+                     std::move(touched));
     }
 
     // --- protected windows and blackout periods --------------------------------
@@ -300,13 +388,16 @@ PreconditionReport evaluate_preconditions(const GateContext& context) {
             continue;
         }
         const bool facility_wide = found->targets.empty();
-        const TargetRef target = facility_wide ? TargetRef{} : found->targets.front();
+        std::vector<TargetRef> touched = touched_targets(facility, found->targets, plan.scope);
+        const TargetRef target = facility_wide || touched.empty() ? TargetRef{} : touched.front();
         // A facility-wide protected window and a scoped blackout are different
         // facts and are reported with different codes.
         const ErrorCode code = facility_wide ? ErrorCode::ProtectedWindowActive : ErrorCode::BlackoutPeriodActive;
-        add(make_condition(code, false, found->hard, true, target,
-                           "the requested window falls inside a blackout period: " + found->reason, 0, 0, true),
-            target);
+        add_touching(make_condition(code, false, found->hard, true, target,
+                                    "the requested window falls inside blackout period " + blackout_id.name() +
+                                        ": " + found->reason,
+                                    0, 0, true),
+                     std::move(touched));
     }
 
     // --- lifecycle -------------------------------------------------------------
@@ -315,13 +406,12 @@ PreconditionReport evaluate_preconditions(const GateContext& context) {
         if (asset == nullptr) {
             continue;
         }
-        if (is_lifecycle_serviceable(asset->lifecycle)) {
-            continue;
-        }
+        const bool serviceable = is_lifecycle_serviceable(asset->lifecycle);
         const TargetRef target = target_of(TargetKind::Asset, asset->id.name());
-        add(make_condition(ErrorCode::LifecycleStateInvalid, false, true, false, target,
+        add(make_condition(ErrorCode::LifecycleStateInvalid, serviceable, true, false, target,
                            "asset is in lifecycle state '" + std::string(to_string(asset->lifecycle)) +
-                               "', which cannot be the target of maintenance",
+                               (serviceable ? "', which can be the target of maintenance"
+                                            : "', which cannot be the target of maintenance"),
                            0, 0, true),
             target);
     }
@@ -333,7 +423,8 @@ PreconditionReport evaluate_preconditions(const GateContext& context) {
         if (definition == nullptr) {
             continue;
         }
-        const std::uint32_t floor = group.required_units + facility.policy.min_redundancy_margin_units;
+        const std::uint64_t floor =
+            std::uint64_t{group.required_units} + facility.policy.min_redundancy_margin_units;
         const TargetRef target = target_of(TargetKind::Site, definition->site.name());
         const bool satisfied = group.surviving_units >= floor;
         const std::string prefix = "redundancy group " + group.id.name() + ": ";
@@ -357,8 +448,9 @@ PreconditionReport evaluate_preconditions(const GateContext& context) {
             std::max<std::int64_t>(0, facility.policy.min_spare_capacity_units));
         const TargetRef target = target_of(TargetKind::Site, pool->site.name());
         add(make_condition(ErrorCode::SpareCapacityInsufficient, spare >= required, false, true, target,
-                           spare >= required ? "spare capacity is above the floor"
-                                             : "spare capacity is below the policy floor",
+                           "capacity pool " + pool->id.name() +
+                               (spare >= required ? ": spare capacity is above the floor"
+                                                  : ": spare capacity is below the policy floor"),
                            spare, required, true),
             target);
     }
@@ -427,6 +519,10 @@ PreconditionReport evaluate_preconditions(const GateContext& context) {
     }
 
     // --- concurrent maintenance --------------------------------------------------
+    const TargetRef anchor = plan.scope.targets().empty() ? TargetRef{} : plan.scope.targets().front();
+    const std::vector<RackId> racks = racks_of(facility, plan.scope);
+    std::map<RackId, std::uint32_t> windows_on_rack;
+    bool scope_held = false;
     for (const PlanRecord* other : context.other_active_plans) {
         if (other == nullptr || other->plan.id == plan.id) {
             continue;
@@ -434,14 +530,39 @@ PreconditionReport evaluate_preconditions(const GateContext& context) {
         if (!is_started(other->phase) && other->phase != PlanPhase::Ready) {
             continue;
         }
-        if (!facility.scope_conflicts(plan.scope, other->plan.scope)) {
+        if (!facility.scope_touches(plan.scope, other->plan.scope)) {
+            for (const auto& rack : racks_of(facility, other->plan.scope)) {
+                ++windows_on_rack[rack];
+            }
             continue;
         }
-        const TargetRef target = plan.scope.targets().empty() ? TargetRef{} : plan.scope.targets().front();
-        add(make_condition(ErrorCode::ConcurrentMaintenanceConflict, false, true, false, target,
+        scope_held = true;
+        add(make_condition(ErrorCode::ConcurrentMaintenanceConflict, false, true, false, anchor,
                            "plan '" + other->plan.id.name() + "' already holds this scope", 0,
                            static_cast<std::int64_t>(facility.policy.max_concurrent_windows_per_rack), true),
-            target);
+            anchor);
+    }
+    // Windows on different assets do not share a scope, and still share the rack the
+    // policy limits.
+    for (const auto& rack : racks) {
+        const auto held = windows_on_rack.find(rack);
+        if (scope_held || held == windows_on_rack.end() ||
+            held->second < facility.policy.max_concurrent_windows_per_rack) {
+            continue;
+        }
+        scope_held = true;
+        add(make_condition(ErrorCode::ConcurrentMaintenanceConflict, false, true, false,
+                           target_of(TargetKind::Rack, rack.name()),
+                           "other plans hold every concurrent window the policy allows on this rack",
+                           static_cast<std::int64_t>(held->second),
+                           static_cast<std::int64_t>(facility.policy.max_concurrent_windows_per_rack), true),
+            target_of(TargetKind::Rack, rack.name()));
+    }
+    if (!scope_held) {
+        add(make_condition(ErrorCode::ConcurrentMaintenanceConflict, true, true, false, anchor,
+                           "no other plan holds this scope", 0,
+                           static_cast<std::int64_t>(facility.policy.max_concurrent_windows_per_rack), true),
+            anchor);
     }
 
     // --- waivers ---------------------------------------------------------------
@@ -453,7 +574,10 @@ PreconditionReport evaluate_preconditions(const GateContext& context) {
             if (!entry.result.waivable) {
                 break;
             }
-            if (!entry.target.empty() && grant.covers(entry.result.condition, entry.target, now)) {
+            if (!entry.targets.empty() &&
+                std::all_of(entry.targets.begin(), entry.targets.end(), [&](const TargetRef& target) {
+                    return !target.empty() && grant.covers(entry.result.condition, target, now);
+                })) {
                 entry.result.waiver = grant.id;
                 report.applied_exceptions.push_back(grant.id);
                 break;
@@ -789,11 +913,15 @@ Status check_approval_fence(const ApprovalRecord& approval, const PreconditionRe
              ErrorCode::StaleMaintenanceGeneration, "maintenance-generation", "maintenance generation changed");
     mismatch(!(approval.facility_epoch == facility.facility_epoch), ErrorCode::StaleFacilityEpoch, "facility-epoch",
              "facility epoch changed");
-    mismatch(!(approval.policy_digest == evaluation.policy_digest), ErrorCode::StaleApproval, "policy-digest",
+    mismatch(!(approval.policy_digest == evaluation.policy_digest) ||
+                 !(approval.policy_digest == facility.policy.compute_digest()),
+             ErrorCode::StaleApproval, "policy-digest",
              "the policy document changed inside the same generation");
     mismatch(!(approval.dependency_digest == facility.dependency_digest), ErrorCode::StaleApproval,
              "dependency-digest", "the dependency projection changed inside the same generation");
-    mismatch(!(approval.facility_digest == evaluation.facility_digest), ErrorCode::StaleApproval, "facility-digest",
+    mismatch(!(approval.facility_digest == evaluation.facility_digest) ||
+                 !(approval.facility_digest == facility.digest),
+             ErrorCode::StaleApproval, "facility-digest",
              "the facility view changed inside the same generation");
     mismatch(!(approval.evaluation_digest == evaluation.digest), ErrorCode::StaleApproval, "evaluation-digest",
              "the recorded evaluation is not the one that was approved");
@@ -805,6 +933,153 @@ Status check_approval_fence(const ApprovalRecord& approval, const PreconditionRe
                            condition.subject, condition.detail));
     }
     return primary;
+}
+
+Status check_plan_fence(const FacilitySnapshot& facility, const MaintenancePlan& plan,
+                        const PreconditionReport& evaluation) {
+    Status primary;
+    const auto differs = [&primary](bool mismatch, ErrorCode code, std::string what) {
+        if (mismatch) {
+            primary.merge(fail(code, "a generation this decision was taken against has changed", std::move(what)));
+        }
+    };
+    differs(!(facility.control_epoch == plan.control_epoch), ErrorCode::StaleAuthority, "control-epoch");
+    differs(!(facility.policy_generation == plan.policy_generation), ErrorCode::StalePolicyGeneration,
+            "policy-generation");
+    differs(!(facility.dependency_generation == plan.dependency_generation), ErrorCode::StaleDependencyGeneration,
+            "dependency-generation");
+    differs(!(facility.capacity_generation == plan.capacity_generation), ErrorCode::StaleCapacityGeneration,
+            "capacity-generation");
+    differs(!(facility.topology_generation == plan.topology_generation), ErrorCode::StaleTopologyGeneration,
+            "topology-generation");
+    differs(!(facility.maintenance_generation == plan.maintenance_generation),
+            ErrorCode::StaleMaintenanceGeneration, "maintenance-generation");
+    differs(!(facility.facility_epoch == plan.facility_epoch), ErrorCode::StaleFacilityEpoch, "facility-epoch");
+    differs(!(facility.dependency_digest == plan.dependency_digest), ErrorCode::StaleApproval, "dependency-digest");
+    if (evaluation.plan_revision.is_set() && evaluation.plan_revision != plan.revision) {
+        primary.merge(fail(ErrorCode::StaleRevision, "the recorded evaluation belongs to another revision", "plan",
+                           plan.id.name()));
+    }
+    return primary;
+}
+
+Status approve_gate(const FacilitySnapshot& facility, const PlanRecord& record, Timestamp now) {
+    if (auto status = check_plan_fence(facility, record.plan, *record.evaluation); !status.ok()) {
+        return status;
+    }
+    for (const auto& id : record.evaluation->applied_exceptions) {
+        const ExceptionGrant* grant = record.find_exception(id);
+        if (grant == nullptr || !grant->active_at(now)) {
+            return fail(ErrorCode::ExceptionExpired,
+                        "an exception this evaluation relies on is no longer in force; evaluate again", "exception",
+                        id.name());
+        }
+    }
+    return Status::success();
+}
+
+Status begin_gate(const GateContext& context, PreconditionReport& fresh) {
+    const FacilitySnapshot& facility = *context.facility;
+    const PlanRecord& record = *context.record;
+    const Timestamp now = context.now;
+    if (record.recovery_required) {
+        return fail(ErrorCode::RecoveryRequired,
+                    "this window was interrupted; it must be recovered and fresh stop evidence accepted", "plan",
+                    record.plan.id.name());
+    }
+    // Outstanding obligations are reported before the phase gate: "drain
+    // requested is not drained" is a more useful answer than "not ready", and
+    // it is the same answer for every phase in which obligations exist.
+    if (!record.obligations.obligations.empty()) {
+        const ObligationStatusReport statuses = derive_obligation_status(record, now);
+        if (!statuses.ready_for_isolation) {
+            return fail(ErrorCode::ObligationsOutstanding,
+                        "pre-drain and isolation obligations are still outstanding", "plan",
+                        outstanding_names(statuses, false));
+        }
+    }
+    if (record.phase != PlanPhase::Ready) {
+        return fail(ErrorCode::NotReady, "work may only begin from a ready plan", "plan",
+                    std::string(to_string(record.phase)));
+    }
+    if (!record.approval.has_value() || !record.evaluation.has_value()) {
+        return fail(ErrorCode::NotApproved, "the plan carries no approval", "plan", record.plan.id.name());
+    }
+    if (auto status = check_approval_fence(*record.approval, *record.evaluation, facility); !status.ok()) {
+        return status;
+    }
+    if (record.approval->expired_at(now)) {
+        return fail(ErrorCode::StaleApproval,
+                    "the approval has expired; cancel this plan and propose the work again", "plan",
+                    record.plan.id.name());
+    }
+    if (now < record.plan.window.start) {
+        return fail(ErrorCode::WindowNotOpen, "the requested window has not opened", "plan",
+                    std::to_string(record.plan.window.start));
+    }
+    if (now > record.plan.window.end) {
+        return fail(ErrorCode::WindowExpired, "the requested window has closed", "plan",
+                    std::to_string(record.plan.window.end));
+    }
+    fresh = evaluate_preconditions(context);
+    return fresh.satisfied ? Status::success() : primary_blocker(fresh);
+}
+
+Status complete_gate(const FacilitySnapshot& facility, const PlanRecord& record, Timestamp now) {
+    if (record.recovery_required) {
+        return fail(ErrorCode::RecoveryRequired,
+                    "this window was interrupted and has not been recovered with fresh evidence", "plan",
+                    record.plan.id.name());
+    }
+    if (record.phase != PlanPhase::Restore) {
+        return fail(ErrorCode::IllegalPhase, "completion follows a verified restoration", "plan",
+                    std::string(to_string(record.phase)));
+    }
+    if (!record.approval.has_value() || !record.evaluation.has_value()) {
+        return fail(ErrorCode::NotApproved, "the plan carries no approval", "plan", record.plan.id.name());
+    }
+    if (auto status = check_approval_fence(*record.approval, *record.evaluation, facility); !status.ok()) {
+        return status;
+    }
+    if (record.approval->expired_at(now)) {
+        return fail(ErrorCode::StaleApproval,
+                    "the approval expired before completion; the restored window can only be cancelled", "plan",
+                    record.plan.id.name());
+    }
+    return restored_gate(facility, record, derive_obligation_status(record, now),
+                         ErrorCode::ObligationsOutstanding,
+                         "completion evidence is missing: obligations remain outstanding");
+}
+
+Status cancel_gate(const std::optional<FacilitySnapshot>& facility, const PlanRecord& record, Timestamp now) {
+    switch (record.phase) {
+        case PlanPhase::Proposed:
+        case PlanPhase::Evaluating:
+        case PlanPhase::Blocked:
+        case PlanPhase::Approved:
+        case PlanPhase::PreDrain:
+        case PlanPhase::Ready:
+            return Status::success();
+        case PlanPhase::Restore:
+            break;
+        default:
+            return fail(ErrorCode::IllegalPhase,
+                        "work has started; record the stop and verify restoration before cancelling", "plan",
+                        std::string(to_string(record.phase)));
+    }
+    // Cancelling a window that already touched the plant is only allowed
+    // once the facility is demonstrably back in its protected posture.
+    if (record.recovery_required) {
+        return fail(ErrorCode::RecoveryRequired,
+                    "this window was interrupted and has not been recovered with fresh evidence", "plan",
+                    record.plan.id.name());
+    }
+    if (!facility.has_value()) {
+        return fail(ErrorCode::MissingGeneration, "no facility model has been installed", "facility");
+    }
+    return restored_gate(*facility, record, derive_obligation_status(record, now),
+                         ErrorCode::RestorationOutstanding,
+                         "the facility has not been restored, so this window cannot be cancelled");
 }
 
 Status primary_blocker(const PreconditionReport& report) {

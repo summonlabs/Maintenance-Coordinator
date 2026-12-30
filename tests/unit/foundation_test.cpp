@@ -175,48 +175,6 @@ void check_json_rejected(std::string_view text, mc::ErrorCode expected, const ch
 }
 
 // Whole UTF-8 fragments, so a generated string stays valid UTF-8.
-[[nodiscard]] std::string random_text(mc::test::Random& random) {
-    static const std::array<std::string_view, 12> kFragments{
-        "a",  "Z",   "0",          " ",        "\"", "\\\\",
-        "\n", "\t",  "\r",         "/",        "\xC3\xA9", "\xF0\x9F\x98\x80"};
-    std::string out;
-    const std::size_t count = random.next_below(9U);
-    for (std::size_t index = 0; index < count; ++index) {
-        out += kFragments[random.next_below(kFragments.size())];
-    }
-    return out;
-}
-
-[[nodiscard]] mc::json::Value random_json(mc::test::Random& random, std::size_t depth) {
-    const std::uint64_t pick = depth == 0U ? random.next_below(4U) : random.next_below(6U);
-    switch (pick) {
-        case 0U:
-            return mc::json::Value(nullptr);
-        case 1U:
-            return mc::json::Value(random.next_bool());
-        case 2U:
-            return mc::json::Value(static_cast<std::int64_t>(random.next_u64() >> 1U) - 4611686018427387904LL);
-        case 3U:
-            return mc::json::Value(random_text(random));
-        case 4U: {
-            mc::json::Value array = mc::json::Value::array();
-            const std::size_t count = random.next_below(5U);
-            for (std::size_t index = 0; index < count; ++index) {
-                array.push(random_json(random, depth - 1U));
-            }
-            return array;
-        }
-        default: {
-            mc::json::Value object = mc::json::Value::object();
-            const std::size_t count = random.next_below(5U);
-            for (std::size_t index = 0; index < count; ++index) {
-                object.set("k" + std::to_string(index), random_json(random, depth - 1U));
-            }
-            return object;
-        }
-    }
-}
-
 }  // namespace
 
 // ---------------------------------------------------------------------------

@@ -8,6 +8,11 @@ target_link_libraries(maintenance-coordinator PRIVATE
     SummonDCCP::MaintenanceCoordinator
     $<BUILD_INTERFACE:mc_first_party_warnings>)
 
+if(MINGW)
+    # The entry point is wmain.
+    target_link_options(maintenance-coordinator PRIVATE -municode)
+endif()
+
 if(TARGET mc_sanitizers)
     target_link_libraries(maintenance-coordinator PRIVATE $<BUILD_INTERFACE:mc_sanitizers>)
 endif()

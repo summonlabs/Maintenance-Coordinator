@@ -12,6 +12,7 @@
 #ifndef MC_INTERNAL_ENGINE_INTERNAL_HPP
 #define MC_INTERNAL_ENGINE_INTERNAL_HPP
 
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -57,14 +58,21 @@ struct RedundancyView {
     std::vector<Group> groups;  // canonical order by id
 };
 
+// Whether the scoped assets are out of service or back in it.  Decommissioned
+// assets do not come back.
+enum class PlantState : std::uint8_t { DuringMaintenance, Restored };
+
 [[nodiscard]] RedundancyView redundancy_after_maintenance(const FacilitySnapshot& facility,
-                                                          const MaintenancePlan& plan);
-[[nodiscard]] std::vector<RedundancyGroupId> redundancy_below_requirement(const FacilitySnapshot& facility,
-                                                                          const MaintenancePlan& plan);
+                                                          const MaintenancePlan& plan,
+                                                          PlantState state = PlantState::DuringMaintenance);
+[[nodiscard]] std::vector<RedundancyGroupId> redundancy_below_requirement(
+    const FacilitySnapshot& facility, const MaintenancePlan& plan,
+    PlantState state = PlantState::DuringMaintenance);
 // Protected obligations that the maintenance would violate, with the group
 // that would fall below the protection's floor.
 [[nodiscard]] std::vector<ProtectionId> violated_protections(const FacilitySnapshot& facility,
-                                                            const MaintenancePlan& plan);
+                                                            const MaintenancePlan& plan,
+                                                            PlantState state = PlantState::DuringMaintenance);
 
 // ---------------------------------------------------------------------------
 // Obligations
@@ -95,6 +103,26 @@ struct RedundancyView {
 [[nodiscard]] Status check_approval_fence(const ApprovalRecord& approval, const PreconditionReport& evaluation,
                                           const FacilitySnapshot& facility);
 
+// Compares the view a plan was planned against with the current one.
+[[nodiscard]] Status check_plan_fence(const FacilitySnapshot& facility, const MaintenancePlan& plan,
+                                      const PreconditionReport& evaluation);
+
+// ---------------------------------------------------------------------------
+// Command gates
+// ---------------------------------------------------------------------------
+// What a command checks before it changes anything.  The commands and the
+// explanation of a plan ask the same functions.
+
+[[nodiscard]] Status approve_gate(const FacilitySnapshot& facility, const PlanRecord& record, Timestamp now);
+
+// `fresh` receives the preconditions as they are now.
+[[nodiscard]] Status begin_gate(const GateContext& context, PreconditionReport& fresh);
+
+[[nodiscard]] Status complete_gate(const FacilitySnapshot& facility, const PlanRecord& record, Timestamp now);
+
+[[nodiscard]] Status cancel_gate(const std::optional<FacilitySnapshot>& facility, const PlanRecord& record,
+                                 Timestamp now);
+
 // The most primary blocking condition of a report, or success when none
 // blocks.  Used to turn a failed gate into one deterministic error.
 [[nodiscard]] Status primary_blocker(const PreconditionReport& report);
@@ -120,8 +148,8 @@ struct RedundancyView {
 
 // Explains the current state of a plan: why it is where it is, what blocks it,
 // what it still owes, and which commands are available from here.
-[[nodiscard]] Explanation build_explanation(const FacilitySnapshot& facility, const PlanRecord& record,
-                                            Timestamp now);
+// The context is the one a command on this plan would be given.
+[[nodiscard]] Explanation build_explanation(const GateContext& context);
 [[nodiscard]] PlanSummary summarize(const PlanRecord& record);
 
 }  // namespace mc::detail

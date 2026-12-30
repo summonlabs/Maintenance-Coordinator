@@ -702,6 +702,61 @@ bool FacilitySnapshot::target_covers(const TargetRef& outer, const TargetRef& in
     return false;
 }
 
+bool FacilitySnapshot::site_serves(const TargetRef& site, const TargetRef& plant) const {
+    if (site.kind() != TargetKind::Site) {
+        return false;
+    }
+    switch (plant.kind()) {
+        case TargetKind::PowerDomain: {
+            const auto parsed = PowerDomainId::parse(plant.name());
+            const PowerDomain* domain = parsed.ok() ? find_power_domain(parsed.value()) : nullptr;
+            return domain != nullptr && domain->site.name() == site.name();
+        }
+        case TargetKind::CoolingZone: {
+            const auto parsed = CoolingZoneId::parse(plant.name());
+            const CoolingZone* zone = parsed.ok() ? find_cooling_zone(parsed.value()) : nullptr;
+            return zone != nullptr && zone->site.name() == site.name();
+        }
+        case TargetKind::FabricSegment: {
+            const auto parsed = FabricSegmentId::parse(plant.name());
+            const FabricSegment* segment = parsed.ok() ? find_fabric_segment(parsed.value()) : nullptr;
+            return segment != nullptr && segment->site.name() == site.name();
+        }
+        default:
+            return false;
+    }
+}
+
+bool FacilitySnapshot::serves_scope(const TargetRef& plant, const MaintenanceScope& scope) const {
+    const auto names = [&plant](const auto& ids) {
+        return std::any_of(ids.begin(), ids.end(), [&plant](const auto& id) { return id.name() == plant.name(); });
+    };
+    switch (plant.kind()) {
+        case TargetKind::PowerDomain:
+            return names(power_domains_in_scope(scope));
+        case TargetKind::CoolingZone:
+            return names(cooling_zones_in_scope(scope));
+        case TargetKind::FabricSegment:
+            return names(fabric_segments_in_scope(scope));
+        default:
+            return false;
+    }
+}
+
+bool FacilitySnapshot::scope_touches(const MaintenanceScope& a, const MaintenanceScope& b) const {
+    if (scope_conflicts(a, b)) {
+        return true;
+    }
+    for (const auto& left : a.targets()) {
+        for (const auto& right : b.targets()) {
+            if (site_serves(left, right) || site_serves(right, left)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool FacilitySnapshot::scope_conflicts(const MaintenanceScope& a, const MaintenanceScope& b) const {
     for (const auto& left : a.targets()) {
         for (const auto& right : b.targets()) {
@@ -727,18 +782,7 @@ std::vector<BlackoutId> FacilitySnapshot::blackouts_covering(const MaintenanceSc
             result.push_back(blackout.id);  // facility wide
             continue;
         }
-        bool intersects = false;
-        for (const auto& blackout_target : blackout.targets) {
-            for (const auto& scope_target : scope.targets()) {
-                if (target_covers(blackout_target, scope_target) || target_covers(scope_target, blackout_target)) {
-                    intersects = true;
-                    break;
-                }
-            }
-            if (intersects) {
-                break;
-            }
-        }
+        const bool intersects = scope_touches(MaintenanceScope(blackout.targets), scope);
         if (intersects) {
             result.push_back(blackout.id);
         }
@@ -755,18 +799,7 @@ std::vector<IncidentId> FacilitySnapshot::incidents_covering(const MaintenanceSc
         if (active_only && !incident.active) {
             continue;
         }
-        bool intersects = false;
-        for (const auto& incident_target : incident.targets) {
-            for (const auto& scope_target : scope.targets()) {
-                if (target_covers(incident_target, scope_target) || target_covers(scope_target, incident_target)) {
-                    intersects = true;
-                    break;
-                }
-            }
-            if (intersects) {
-                break;
-            }
-        }
+        const bool intersects = scope_touches(MaintenanceScope(incident.targets), scope);
         if (intersects) {
             result.push_back(incident.id);
         }
@@ -779,19 +812,7 @@ std::vector<IncidentId> FacilitySnapshot::incidents_covering(const MaintenanceSc
 std::vector<ProtectionId> FacilitySnapshot::protections_covering(const MaintenanceScope& scope) const {
     std::vector<ProtectionId> result;
     for (const auto& protection : protected_obligations) {
-        bool intersects = false;
-        for (const auto& protection_target : protection.targets) {
-            for (const auto& scope_target : scope.targets()) {
-                if (target_covers(protection_target, scope_target) ||
-                    target_covers(scope_target, protection_target)) {
-                    intersects = true;
-                    break;
-                }
-            }
-            if (intersects) {
-                break;
-            }
-        }
+        const bool intersects = scope_touches(MaintenanceScope(protection.targets), scope);
         if (intersects) {
             result.push_back(protection.id);
         }

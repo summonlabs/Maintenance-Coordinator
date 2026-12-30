@@ -68,3 +68,15 @@ if(MC_BUILD_CLI)
     mc_add_system_test(system_cli_e2e system/cli_e2e_test.cpp)
     add_dependencies(system_cli_e2e maintenance-coordinator)
 endif()
+
+# One program for each promise of the README.  Every case works in a folder of its
+# own.
+foreach(subject IN ITEMS gates lifecycle store tool)
+    if(subject STREQUAL "tool" AND NOT MC_BUILD_CLI)
+        continue()
+    endif()
+    mc_add_test(test_contract_${subject} contract/test_contract_${subject}.cpp contract)
+    if(subject STREQUAL "tool")
+        add_dependencies(test_contract_tool maintenance-coordinator)
+    endif()
+endforeach()

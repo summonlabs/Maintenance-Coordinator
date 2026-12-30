@@ -104,16 +104,20 @@ inline void record_failure(const char* file, int line, const std::string& text) 
 
 inline int run_all(int argc, char** argv) {
     std::string filter;
+    std::string only_case;
     for (int index = 1; index < argc; ++index) {
         const std::string argument = argv[index];
         if (argument == "--filter" && index + 1 < argc) {
             filter = argv[index + 1];
+        } else if (argument == "--case" && index + 1 < argc) {
+            only_case = argv[index + 1];
         }
     }
     int passed = 0;
     int skipped = 0;
     for (const auto& test : registry()) {
-        if (!filter.empty() && std::string(test.name).find(filter) == std::string::npos) {
+        if ((!filter.empty() && std::string(test.name).find(filter) == std::string::npos) ||
+            (!only_case.empty() && test.name != only_case)) {
             ++skipped;
             continue;
         }
